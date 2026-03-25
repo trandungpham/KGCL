@@ -105,7 +105,7 @@ MGCA-ISIC/
     │   └── vits.py
     └── kgcl/
         ├── __init__.py
-        └── kgcl_module.py      # MGCA_ISIC (joint training)
+        └── multitask_module.py # PretrainModule / FinetuneModule
 ```
 
 ## Requirements

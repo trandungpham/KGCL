@@ -1,6 +1,6 @@
 """
 ================================================================================
-MGCA Encoders: Image and Text Encoder Implementations
+Encoders: Image and Text Encoder Implementations
 ================================================================================
 This module implements the encoder backbones for the MGCA framework:
 
@@ -9,12 +9,6 @@ This module implements the encoder backbones for the MGCA framework:
    - Extracts both GLOBAL features (image-level) and LOCAL features (patch-level)
    - Global features: Used for instance-wise alignment (ITA)
    - Local features: Used for token-wise alignment (CTA)
-
-2. TEXT ENCODER (BertEncoder)  
-   - Uses BioClinicalBERT (specialized for medical text)
-   - Extracts both GLOBAL features (report-level) and LOCAL features (word-level)
-   - Aggregates subword tokens back to word-level features
-   - Provides attention weights for importance weighting
 
 Projection Heads:
 - GlobalEmbedding: Projects global features to joint embedding space
@@ -64,8 +58,7 @@ from transformers import AutoTokenizer, BertConfig, BertTokenizer, logging
 
 # Relative imports for standalone package
 from . import cnn_backbones
-from .med import BertModel
-from .vits import create_vit
+from .vits import create_vit, interpolate_pos_embed
 
 # Suppress transformer warnings for cleaner output
 logging.set_verbosity_error()
@@ -198,13 +191,15 @@ class ImageEncoder(nn.Module):
                  text_feat_dim: int = 768,
                  output_dim: int = 768,
                  hidden_dim: int = 2048,
-                 pretrained: bool = True
+                 pretrained: bool = True,
+                 image_size: int = 224,
                  ):
         super(ImageEncoder, self).__init__()
 
         self.model_name = model_name
         self.output_dim = output_dim
         self.text_feat_dim = text_feat_dim
+        self.image_size = image_size
 
         if "vit" in model_name:
             # =========================================================
@@ -218,8 +213,6 @@ class ImageEncoder(nn.Module):
             
             vit_grad_ckpt = False  # Gradient checkpointing (saves memory)
             vit_ckpt_layer = 0     # Checkpoint layer
-            image_size = 224       # Standard ViT input size
-
             # Extract ViT variant name (e.g., "vit_base" → "base")
             vit_name = model_name[4:]
             self.model, vision_width = create_vit(
@@ -233,6 +226,10 @@ class ImageEncoder(nn.Module):
                 url="https://dl.fbaipublicfiles.com/deit/deit_base_patch16_224-b5f2ef4d.pth",
                 map_location="cpu", check_hash=True)
             state_dict = checkpoint["model"]
+            if "pos_embed" in state_dict:
+                state_dict["pos_embed"] = interpolate_pos_embed(
+                    state_dict["pos_embed"], self.model
+                )
             msg = self.model.load_state_dict(state_dict, strict=False)
 
             # Global embedding projection: [CLS] token → joint space
@@ -374,309 +371,7 @@ class ImageEncoder(nn.Module):
             return img_feat[:, 0].contiguous(), img_feat[:, 1:].contiguous()
 
 
-class BertEncoder(nn.Module):
-    """
-    Text Encoder for MGCA using BioClinicalBERT.
-    
-    BioClinicalBERT is a domain-specific BERT model pretrained on:
-    - PubMed abstracts (biomedical literature)
-    - MIMIC-III clinical notes (medical records)
-    
-    This makes it particularly suited for understanding medical terminology
-    and clinical language in radiology reports.
-    
-    Features:
-    - GLOBAL feature: [CLS] token embedding (report-level)
-    - LOCAL features: Word embeddings (word-level)
-    - Token aggregation: Combines subword tokens back to words
-    - Attention weights: For importance weighting in CTA loss
-    
-    Args:
-        tokenizer: Optional custom tokenizer (uses default if None)
-        emb_dim: BERT embedding dimension (768)
-        output_dim: Output embedding dimension after projection
-        hidden_dim: Hidden dimension in projection heads
-        freeze_bert: Whether to freeze BERT weights during training
-    """
-    def __init__(self,
-                 tokenizer: BertTokenizer = None,
-                 emb_dim: int = 768,
-                 output_dim: int = 128,
-                 hidden_dim: int = 2048,
-                 freeze_bert: bool = True):
-        super(BertEncoder, self).__init__()
-        
-        # Model configuration
-        self.bert_type = "emilyalsentzer/Bio_ClinicalBERT"
-        self.last_n_layers = 1           # Use only last BERT layer
-        self.aggregate_method = "sum"    # How to combine subword tokens
-        self.embedding_dim = emb_dim     # BERT hidden size
-        self.output_dim = output_dim     # Final embedding size
-        self.freeze_bert = freeze_bert   # Whether to freeze BERT
-        self.agg_tokens = True           # Aggregate subword tokens to words
-
-        # Load BERT configuration from local file
-        self.config = BertConfig.from_json_file(
-            os.path.join(BASE_DIR, "../../configs/bert_config.json"))
-        
-        # Load pretrained BioClinicalBERT
-        # Note: We don't use the pooling layer since we extract features manually
-        self.model = BertModel.from_pretrained(
-            self.bert_type,
-            config=self.config,
-            add_pooling_layer=False,  # We'll use [CLS] token directly
-        )
-
-        # Initialize tokenizer
-        if tokenizer:
-            self.tokenizer = tokenizer
-        else:
-            self.tokenizer = AutoTokenizer.from_pretrained(self.bert_type)
-
-        # Create reverse vocabulary mapping for decoding
-        # idx → word (used for aggregating subword tokens)
-        self.idxtoword = {v: k for k, v in self.tokenizer.get_vocab().items()}
-
-        # Optionally freeze BERT parameters
-        # This can help with limited data or to preserve pretrained knowledge
-        if self.freeze_bert is True:
-            print("Freezing BERT model")
-            for param in self.model.parameters():
-                param.requires_grad = False
-
-        # Projection heads
-        # Global: [CLS] token → joint embedding space
-        self.global_embed = GlobalEmbedding(
-            self.embedding_dim, hidden_dim, self.output_dim)
-        
-        # Local: Word tokens → joint embedding space
-        self.local_embed = LocalEmbedding(
-            self.embedding_dim, hidden_dim, self.output_dim)
-
-    def aggregate_tokens(self, embeddings, caption_ids, last_layer_attn):
-        """
-        Aggregate subword tokens back to word-level representations.
-        
-        BERT uses WordPiece tokenization which splits rare words into subwords.
-        For example: "pneumothorax" → ["pne", "##um", "##oth", "##or", "##ax"]
-        
-        This function combines these subword tokens back to word-level:
-        - Subwords starting with "##" are merged with previous token
-        - Embeddings are summed (not averaged) for merged tokens
-        - Attention weights are also summed
-        
-        Args:
-            embeddings: BERT outputs [B, 1, seq_len, hidden_dim]
-            caption_ids: Token IDs [B, seq_len]
-            last_layer_attn: Attention weights from last layer [B, seq_len-1]
-            
-        Returns:
-            tuple:
-                - aggregated_embeddings: [B, 1, seq_len, hidden_dim]
-                - sentences: List of decoded words
-                - attention_weights: Aggregated attention [B, seq_len]
-                
-        Example:
-            Input tokens: ["[CLS]", "the", "patient", "has", "pne", "##um", "##onia"]
-            Output words: ["[CLS]", "the", "patient", "has", "pneumonia"]
-        """
-        _, num_layers, num_words, dim = embeddings.shape
-        embeddings = embeddings.permute(0, 2, 1, 3)  # [B, seq_len, layers, dim]
-        
-        agg_embs_batch = []
-        sentences = []
-        last_attns = []
-        raw_to_agg_batch = []
-
-        # Process each sample in batch
-        for embs, caption_id, last_attn in zip(embeddings, caption_ids, last_layer_attn):
-            agg_embs = []       # Aggregated embeddings
-            token_bank = []     # Buffer for subword tokens
-            words = []          # Decoded words
-            word_bank = []      # Buffer for subword strings
-            attns = []          # Aggregated attention
-            attn_bank = []      # Buffer for subword attention
-            token_positions = []
-            raw_to_agg = torch.full((caption_id.size(0),), -1, dtype=torch.long, device=caption_id.device)
-
-            # Process each token
-            for pos, (word_emb, word_id) in enumerate(zip(embs, caption_id)):
-                word = self.idxtoword[word_id.item()]
-                attn = last_attn[pos - 1] if pos > 0 and (pos - 1) < last_attn.size(0) else last_attn.new_zeros(())
-
-                if word == "[CLS]":
-                    agg_embs.append(word_emb)
-                    words.append(word)
-                    attns.append(attn)
-                    raw_to_agg[pos] = len(agg_embs) - 1
-                    continue
-                
-                if word == "[SEP]":
-                    # End of sentence - flush buffer and add [SEP]
-                    if token_bank:
-                        new_emb = torch.stack(token_bank).sum(axis=0)  # Sum subword embeddings
-                        agg_embs.append(new_emb)
-                        words.append("".join(word_bank))
-                        attns.append(torch.stack(attn_bank).sum())
-                        agg_idx = len(agg_embs) - 1
-                        for token_pos in token_positions:
-                            raw_to_agg[token_pos] = agg_idx
-                    
-                    # Add [SEP] token
-                    agg_embs.append(word_emb)
-                    words.append(word)
-                    attns.append(attn)
-                    raw_to_agg[pos] = len(agg_embs) - 1
-                    break
-                    
-                # Check if this is a subword (starts with "##")
-                if not word.startswith("##"):
-                    # New word - flush previous buffer if exists
-                    if len(word_bank) == 0:
-                        # First token, start buffer
-                        token_bank.append(word_emb)
-                        word_bank.append(word)
-                        attn_bank.append(attn)
-                        token_positions = [pos]
-                    else:
-                        # Flush previous word
-                        new_emb = torch.stack(token_bank).sum(axis=0)
-                        agg_embs.append(new_emb)
-                        words.append("".join(word_bank))
-                        attns.append(torch.stack(attn_bank).sum())
-                        agg_idx = len(agg_embs) - 1
-                        for token_pos in token_positions:
-                            raw_to_agg[token_pos] = agg_idx
-
-                        # Start new word buffer
-                        token_bank = [word_emb]
-                        word_bank = [word]
-                        attn_bank = [attn]
-                        token_positions = [pos]
-                else:
-                    # Subword - add to current buffer (remove "##" prefix)
-                    token_bank.append(word_emb)
-                    word_bank.append(word[2:])  # Remove "##"
-                    attn_bank.append(attn)
-                    token_positions.append(pos)
-
-            if token_bank and (len(agg_embs) == 0 or words[-1] != "[SEP]"):
-                new_emb = torch.stack(token_bank).sum(axis=0)
-                agg_embs.append(new_emb)
-                words.append("".join(word_bank))
-                attns.append(torch.stack(attn_bank).sum())
-                agg_idx = len(agg_embs) - 1
-                for token_pos in token_positions:
-                    raw_to_agg[token_pos] = agg_idx
-                    
-            # Stack and pad to original sequence length
-            agg_embs = torch.stack(agg_embs)
-            padding_size = num_words - len(agg_embs)
-            paddings = torch.zeros(padding_size, num_layers, dim, device=agg_embs.device)
-            paddings = paddings.type_as(agg_embs)
-            
-            # Pad words and attention
-            words = words + ["[PAD]"] * padding_size
-            last_attns.append(
-                torch.cat(
-                    [
-                        torch.stack(attns).to(device=agg_embs.device, dtype=agg_embs.dtype),
-                        torch.zeros(padding_size, device=agg_embs.device, dtype=agg_embs.dtype),
-                    ],
-                    dim=0,
-                )
-            )
-            agg_embs_batch.append(torch.cat([agg_embs, paddings]))
-            sentences.append(words)
-            raw_to_agg_batch.append(raw_to_agg)
-
-        # Stack batch and restore original shape
-        agg_embs_batch = torch.stack(agg_embs_batch)
-        agg_embs_batch = agg_embs_batch.permute(0, 2, 1, 3)  # [B, layers, seq, dim]
-        last_atten_pt = torch.stack(last_attns)
-        last_atten_pt = last_atten_pt.type_as(agg_embs_batch)
-        raw_to_agg_batch = torch.stack(raw_to_agg_batch)
-
-        return agg_embs_batch, sentences, last_atten_pt, raw_to_agg_batch
-
-    def forward(self, ids, attn_mask, token_type, get_local=False):
-        """
-        Forward pass through BERT encoder.
-        
-        Args:
-            ids: Token IDs [batch_size, seq_len]
-            attn_mask: Attention mask [batch_size, seq_len]
-            token_type: Token type IDs [batch_size, seq_len]
-            get_local: Legacy parameter
-            
-        Returns:
-            tuple:
-                - report_feat: Global features [B, hidden_dim] ([CLS] token)
-                - word_feat: Local features [B, seq_len-1, hidden_dim]
-                - last_atten_pt: Attention weights [B, seq_len-1]
-                - sents: Decoded sentences (list of word lists)
-                
-        BERT Processing Flow:
-            1. Input: ["[CLS]", "the", "patient", "has", ..., "[SEP]", "[PAD]", ...]
-            2. BERT encoding: Get hidden states for all tokens
-            3. Token aggregation: Merge subwords back to words
-            4. Split: [CLS] for global, rest for local
-            5. Get attention weights from last layer for importance weighting
-        """
-        # Run BERT forward pass
-        outputs = self.model(ids, attn_mask, token_type,
-                             return_dict=True, mode="text")
-
-        # Extract attention from last layer
-        # Shape: [B, num_heads, seq_len, seq_len]
-        # We get CLS token's attention to other tokens: [B, seq_len-1]
-        last_layer_attn = outputs.attentions[-1][:, :, 0, 1:].mean(dim=1)
-        
-        # Get last hidden state and add dummy layer dimension
-        all_feat = outputs.last_hidden_state.unsqueeze(1)  # [B, 1, seq, hidden]
-
-        # Aggregate subword tokens to word-level
-        if self.agg_tokens:
-            all_feat, sents, last_atten_pt, raw_to_agg = self.aggregate_tokens(
-                all_feat, ids, last_layer_attn)
-            # Remove [CLS] token attention (not used)
-            last_atten_pt = last_atten_pt[:, 1:].contiguous()
-        else:
-            # No aggregation - use raw tokens
-            sents = [[self.idxtoword[w.item()] for w in sent]
-                     for sent in ids]
-            raw_to_agg = torch.arange(ids.size(1), device=ids.device).unsqueeze(0).expand(ids.size(0), -1)
-
-        # Remove layer dimension (we only use last layer)
-        if self.last_n_layers == 1:
-            all_feat = all_feat[:, 0]  # [B, seq, hidden]
-
-        # Split into global and local features
-        report_feat = all_feat[:, 0].contiguous()   # [CLS] token → global
-        word_feat = all_feat[:, 1:].contiguous()    # Other tokens → local
-
-        return report_feat, word_feat, last_atten_pt, sents, raw_to_agg
-
-
 if __name__ == "__main__":
-    # Test the encoder - run from package root
     import sys
     import os
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    
-    from datasets.pretrain_dataset import MultimodalPretrainingDataset
-    from datasets.transforms import DataTransforms
-    
-    transform = DataTransforms(is_train=True)
-    dataset = MultimodalPretrainingDataset(split="train", transform=transform)
-
-    for i, data in enumerate(dataset):
-        imgs, caps, cap_len, key = data
-        # Test on samples with full attention mask (no padding)
-        if caps["attention_mask"].sum() == 112:
-            model = BertEncoder()
-            report_feat, sent_feat, sent_mask, sents = model(
-                caps["input_ids"],
-                caps["attention_mask"],
-                caps["token_type_ids"],
-                get_local=True)

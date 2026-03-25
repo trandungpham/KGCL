@@ -1,9 +1,9 @@
 """
-MGCA-ISIC Backbone Models
+Backbone Models
 """
 
 from .cnn_backbones import resnet_18, resnet_34, resnet_50, Identity
-from .encoder import ImageEncoder, BertEncoder, GlobalEmbedding, LocalEmbedding
+from .encoder import ImageEncoder, GlobalEmbedding, LocalEmbedding
 
 __all__ = [
     # CNN backbones
@@ -13,7 +13,6 @@ __all__ = [
     "Identity",
     # Encoders
     "ImageEncoder",
-    "BertEncoder",
     "GlobalEmbedding",
     "LocalEmbedding",
 ]
