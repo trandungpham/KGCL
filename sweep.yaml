@@ -22,6 +22,11 @@ parameters:
       - efficientnet_b3
       - swin_base_patch4_window7_224
 
+  crop_size:
+    values:
+      - 224
+      - 384
+
   learning_rate:
     values:
       - 1.0e-5
