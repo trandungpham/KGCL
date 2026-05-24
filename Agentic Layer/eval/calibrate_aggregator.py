@@ -116,22 +116,32 @@ def calibrate(
     out_path: Path,
     image_col: str = "image",
     label_col: str = "binary_label",
+    diagnosis_col: str = "diagnosis",
     ece_baseline_ceiling: float = 0.10,
 ) -> CalibrationResult:
     import pandas as pd
+    from ..data.binary_label_map import to_binary_idx
+
     df = pd.read_csv(val_csv)
-    if image_col not in df.columns or label_col not in df.columns:
-        raise ValueError(f"validation CSV needs {image_col} and {label_col} columns")
+    if image_col not in df.columns:
+        raise ValueError(f"validation CSV needs the {image_col!r} column")
+    if label_col not in df.columns and diagnosis_col not in df.columns:
+        raise ValueError(
+            f"validation CSV needs either {label_col!r} or {diagnosis_col!r}"
+        )
 
     records = []
     case_lists = []
-    y_true = []
+    y_true: list = []
     for _, row in df.iterrows():
         image_id = str(row[image_col])
         record, cases = _load_record_with_cases(records_dir, image_id)
         records.append(record)
         case_lists.append(cases)
-        y_true.append(1 if str(row[label_col]).lower() == "malignant" else 0)
+        if label_col in df.columns and pd.notna(row[label_col]):
+            y_true.append(1 if str(row[label_col]).lower() == "malignant" else 0)
+        else:
+            y_true.append(1 if to_binary_idx(row[diagnosis_col], strict=False) == 1 else 0)
     y_true = np.asarray(y_true, dtype=int)
 
     alpha_grid   = [0.30, 0.45, 0.60, 0.75, 0.90]

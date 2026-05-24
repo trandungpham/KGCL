@@ -75,49 +75,68 @@ command below assumes that path.
 
 ---
 
-## 2. Prepare the test dataset (README §6.2)
+## 2. Prepare the existing splits (README §6.2)
 
-### 2.1 Build a lesion-grouped train / val / test split
+> **Important.** CGCL was trained on the splits already in
+> `Annotated_data/{train,val,test}.csv`. Creating a fresh
+> lesion-grouped split here would move originally-train images into the
+> new test fold and leak the backbone into evaluation. We re-use the
+> existing CSVs verbatim and only **add** the columns the agentic layer
+> needs.
+
+### 2.1 Enrich the existing splits
+
+Adds `binary_label` to all three splits and marks
+`is_pathology_confirmed` on the test split. Originals stay untouched —
+enriched copies land under `Agentic Layer/data/splits/existing/`.
 
 ```bash
-python -m agentic_layer.data.lesion_split \
-    --annotations Annotated_data/annotations_index.csv \
-    --metadata    Dataprocess/Metadata.csv \
-    --out         "Agentic Layer/data/splits/lesion_grouped" \
-    --test_size   0.20 \
-    --val_size    0.10 \
-    --seed        42
+python -m agentic_layer.data.prepare_splits --summarise
 ```
 
-Writes `train.csv`, `val.csv`, `test.csv` under
-`Agentic Layer/data/splits/lesion_grouped/`. The script aborts if any
-lesion crosses folds.
+Expected output for this repo:
 
-### 2.2 Verify no test image was seen during training
+```
+split        in    out   benign    malig    patho  path
+train       325    325      240       85        -  Agentic Layer/data/splits/existing/train.csv
+val          70     70       52       18        -  Agentic Layer/data/splits/existing/val.csv
+test         70     70       51       19        0  Agentic Layer/data/splits/existing/test.csv
+```
+
+Non-default source / output directories:
+
+```bash
+python -m agentic_layer.data.prepare_splits \
+    --source_dir Annotated_data \
+    --out_dir    "Agentic Layer/data/splits/existing"
+```
+
+### 2.2 Verify no test image leaked into other phase CSVs
+
+The three CSVs we just enriched are already disjoint by construction,
+but the leakage check still flags any test image that ever appeared in
+a Phase 1 / Phase 2 / Phase 3 training feed (which would be a problem).
 
 ```bash
 python -m agentic_layer.data.leakage_check \
-    --train "Agentic Layer/data/splits/lesion_grouped/train.csv" \
-    --val   "Agentic Layer/data/splits/lesion_grouped/val.csv" \
-    --test  "Agentic Layer/data/splits/lesion_grouped/test.csv" \
+    --train "Agentic Layer/data/splits/existing/train.csv" \
+    --val   "Agentic Layer/data/splits/existing/val.csv" \
+    --test  "Agentic Layer/data/splits/existing/test.csv" \
     --phase_csv \
         Annotated_data/train.csv \
         Annotated_data/val.csv \
+        chaos_and_clues/train.csv \
         skincancer_full/phase1.csv
 ```
 
-Exits 1 (and prints the offending image set) on any leak.
+Train ∩ Phase 1 / Phase 2 corpora is **expected** (it's the same data).
+What's *not* expected is the test fold overlapping anything — that's
+what makes the CLI exit 1.
 
-### 2.3 Mark pathology-confirmed rows on the test split
-
-```bash
-python -m agentic_layer.data.pathology_subset \
-    --input  "Agentic Layer/data/splits/lesion_grouped/test.csv" \
-    --output "Agentic Layer/data/splits/lesion_grouped/test_marked.csv"
-```
-
-Appends an `is_pathology_confirmed` boolean column so the evaluation
-runner can report the pathology subset separately.
+> **Skip `agentic_layer.data.lesion_split` entirely on this repo.**
+> The module is kept for situations where you have a raw annotations
+> CSV with no pre-existing split, but using it here would invalidate
+> the trained checkpoint.
 
 ---
 
@@ -132,7 +151,7 @@ checkpoint (see §3.1), so the minimum invocation is:
 
 ```bash
 python -m agentic_layer.retrieval.build_index \
-    --corpus_csv  "Agentic Layer/data/splits/lesion_grouped/train.csv" \
+    --corpus_csv  "Agentic Layer/data/splits/existing/train.csv" \
     --image_dir   Annotated_data/Images \
     --checkpoint  CGCL/checkpoints/calibrate/convnext_base/best.ckpt \
     --batch_size  16
@@ -207,8 +226,8 @@ cache = Path('Agentic Layer/eval/records')
 cache.mkdir(parents=True, exist_ok=True)
 
 for csv in [
-    'Agentic Layer/data/splits/lesion_grouped/val.csv',
-    'Agentic Layer/data/splits/lesion_grouped/test_marked.csv',
+    'Agentic Layer/data/splits/existing/val.csv',
+    'Agentic Layer/data/splits/existing/test.csv',
 ]:
     df = pd.read_csv(csv)
     for image_id in df['image'].astype(str):
@@ -252,7 +271,7 @@ PY
 
 ```bash
 python -m agentic_layer.eval.calibrate_aggregator \
-    --val_csv     "Agentic Layer/data/splits/lesion_grouped/val.csv" \
+    --val_csv     "Agentic Layer/data/splits/existing/val.csv" \
     --records_dir "Agentic Layer/eval/records" \
     --out         "Agentic Layer/eval/calibration.json" \
     --ece_ceiling 0.10
@@ -273,9 +292,9 @@ Runs B1-B5 with bootstrap CIs, pathology subset, per-class breakdown.
 
 ```bash
 python -m agentic_layer.eval.run \
-    --train_csv  "Agentic Layer/data/splits/lesion_grouped/train.csv" \
-    --val_csv    "Agentic Layer/data/splits/lesion_grouped/val.csv" \
-    --test_csv   "Agentic Layer/data/splits/lesion_grouped/test_marked.csv" \
+    --train_csv  "Agentic Layer/data/splits/existing/train.csv" \
+    --val_csv    "Agentic Layer/data/splits/existing/val.csv" \
+    --test_csv   "Agentic Layer/data/splits/existing/test.csv" \
     --image_dir  Annotated_data/Images \
     --checkpoint CGCL/checkpoints/calibrate/convnext_base/best.ckpt \
     --out_dir    "Agentic Layer/eval/results/deterministic" \
@@ -290,9 +309,9 @@ Python entry point and passing your `LLMCallable` (see §8 below).
 
 ```bash
 python -m agentic_layer.eval.run \
-    --train_csv  "Agentic Layer/data/splits/lesion_grouped/train.csv" \
-    --val_csv    "Agentic Layer/data/splits/lesion_grouped/val.csv" \
-    --test_csv   "Agentic Layer/data/splits/lesion_grouped/test_marked.csv" \
+    --train_csv  "Agentic Layer/data/splits/existing/train.csv" \
+    --val_csv    "Agentic Layer/data/splits/existing/val.csv" \
+    --test_csv   "Agentic Layer/data/splits/existing/test.csv" \
     --image_dir  Annotated_data/Images \
     --checkpoint CGCL/checkpoints/calibrate/convnext_base/best.ckpt \
     --out_dir    "Agentic Layer/eval/results/full_random_stub"
@@ -390,9 +409,9 @@ from anthropic_llm import make_claude_llm
 from agentic_layer.eval.run import run
 
 run(
-    train_csv  =Path('Agentic Layer/data/splits/lesion_grouped/train.csv'),
-    val_csv    =Path('Agentic Layer/data/splits/lesion_grouped/val.csv'),
-    test_csv   =Path('Agentic Layer/data/splits/lesion_grouped/test_marked.csv'),
+    train_csv  =Path('Agentic Layer/data/splits/existing/train.csv'),
+    val_csv    =Path('Agentic Layer/data/splits/existing/val.csv'),
+    test_csv   =Path('Agentic Layer/data/splits/existing/test.csv'),
     image_dir  =Path('Annotated_data/Images'),
     checkpoint =Path('CGCL/checkpoints/calibrate/convnext_base/best.ckpt'),
     out_dir    =Path('Agentic Layer/eval/results/full_claude'),
@@ -439,11 +458,10 @@ reproduce a result end-to-end:
 
 | Step | One-liner |
 | ---- | --------- |
-| Split | `python -m agentic_layer.data.lesion_split --annotations Annotated_data/annotations_index.csv --metadata Dataprocess/Metadata.csv --out "Agentic Layer/data/splits/lesion_grouped"` |
-| Leak  | `python -m agentic_layer.data.leakage_check --train .../train.csv --val .../val.csv --test .../test.csv` |
-| Path  | `python -m agentic_layer.data.pathology_subset --input .../test.csv --output .../test_marked.csv` |
+| Prep  | `python -m agentic_layer.data.prepare_splits --summarise` |
+| Leak  | `python -m agentic_layer.data.leakage_check --train "Agentic Layer/data/splits/existing/train.csv" --val "Agentic Layer/data/splits/existing/val.csv" --test "Agentic Layer/data/splits/existing/test.csv"` |
 | Inspect | `python -m agentic_layer.perception.checkpoint_inspect <ckpt>` |
-| Index | `python -m agentic_layer.retrieval.build_index --corpus_csv .../train.csv --image_dir Annotated_data/Images --checkpoint .../best.ckpt` |
-| Calib | `python -m agentic_layer.eval.calibrate_aggregator --val_csv .../val.csv --records_dir "Agentic Layer/eval/records" --out "Agentic Layer/eval/calibration.json"` |
-| Eval  | `python -m agentic_layer.eval.run --train_csv .../train.csv --val_csv .../val.csv --test_csv .../test_marked.csv --image_dir Annotated_data/Images --checkpoint .../best.ckpt --out_dir "Agentic Layer/eval/results/full"` |
+| Index | `python -m agentic_layer.retrieval.build_index --corpus_csv "Agentic Layer/data/splits/existing/train.csv" --image_dir Annotated_data/Images --checkpoint .../best.ckpt` |
+| Calib | `python -m agentic_layer.eval.calibrate_aggregator --val_csv "Agentic Layer/data/splits/existing/val.csv" --records_dir "Agentic Layer/eval/records" --out "Agentic Layer/eval/calibration.json"` |
+| Eval  | `python -m agentic_layer.eval.run --train_csv "Agentic Layer/data/splits/existing/train.csv" --val_csv "Agentic Layer/data/splits/existing/val.csv" --test_csv "Agentic Layer/data/splits/existing/test.csv" --image_dir Annotated_data/Images --checkpoint .../best.ckpt --out_dir "Agentic Layer/eval/results/full"` |
 | View  | `open "Agentic Layer/docs/trace_viewer.html"` |
