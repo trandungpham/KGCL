@@ -3,6 +3,11 @@ Annotations/
 ISIC Images/
 Dataprocess/
 CGCL/__pycache__/
+Agentic Layer/__pycache__/
+Agentic Layer/agent/__pycache__/
+Agentic Layer/data/__pycache__/
+Agentic Layer/eval/__pycache__/
+
 CGCL/checkpoints/
 CGCL/datasets/__pycache__/
 CGCL/models/__pycache__/

@@ -188,6 +188,7 @@ class MultiTaskNet(nn.Module):
             route_weights = None
 
         out = {
+            "pooled": pooled,
             "clue_logits": clue_logits,
             "clue_area_logits": clue_area_logits,
             "chaos_logits": chaos_logits,
@@ -829,11 +830,49 @@ class AuxiliaryCalibrationModule(pl.LightningModule):
         img_size: int = 224,
     ):
         super().__init__()
-        self.save_hyperparameters()
         self.lr = lr
         self.weight_decay = weight_decay
 
-        # Build the full model with agentic aux enabled.
+        # ── Infer auxiliary layer architecture from the checkpoint ────────────
+        # CLI args for num_aux_agents / aux_agent_hidden_dim may differ from what
+        # was used when the Phase 2 model was trained. Reading the actual shapes
+        # from the saved weights avoids size-mismatch errors on load.
+        if phase2_ckpt is not None:
+            raw = torch.load(phase2_ckpt, map_location="cpu", weights_only=False)
+            sd = raw["state_dict"] if "state_dict" in raw else raw
+
+            # Try hyperparameters block first (written by save_hyperparameters).
+            hparams = raw.get("hyper_parameters", {})
+            if "num_aux_agents" in hparams:
+                num_aux_agents = hparams["num_aux_agents"]
+            else:
+                # Fall back to counting agent weight tensors in the state dict.
+                agent_weight_keys = [
+                    k for k in sd
+                    if "auxiliary_layer.estimators.0.agents." in k and k.endswith(".0.weight")
+                ]
+                if agent_weight_keys:
+                    indices = {int(k.split(".agents.")[1].split(".")[0]) for k in agent_weight_keys}
+                    num_aux_agents = len(indices)
+
+            if "aux_agent_hidden_dim" in hparams:
+                aux_agent_hidden_dim = hparams["aux_agent_hidden_dim"]
+            else:
+                # First Linear in each agent: weight shape = (hidden_dim, in_dim).
+                agent0_w = next(
+                    (v for k, v in sd.items()
+                     if "auxiliary_layer.estimators.0.agents.0.0.weight" in k),
+                    None,
+                )
+                if agent0_w is not None:
+                    aux_agent_hidden_dim = agent0_w.shape[0]
+
+            print(f"[AuxCalib] Inferred from checkpoint — "
+                  f"num_aux_agents={num_aux_agents}, aux_agent_hidden_dim={aux_agent_hidden_dim}")
+
+        self.save_hyperparameters()
+
+        # Build the full model with the architecture matching the checkpoint.
         self.model = MultiTaskNet(
             backbone_name=backbone_name,
             pretrained=pretrained,
@@ -848,22 +887,20 @@ class AuxiliaryCalibrationModule(pl.LightningModule):
         )
         self.model._run_diagnosis_head = True
 
-        # Load Phase 2 weights (strict=False so missing auxiliary_layer is initialised fresh).
+        # Load Phase 2 weights (strict=False — auxiliary_layer is initialised fresh).
         if phase2_ckpt is not None:
-            ckpt = torch.load(phase2_ckpt, map_location="cpu", weights_only=False)
-            state_dict = ckpt["state_dict"] if "state_dict" in ckpt else ckpt
             filtered = {
                 k.replace("model.", "", 1): v
-                for k, v in state_dict.items()
+                for k, v in sd.items()
                 if k.startswith("model.")
             }
             missing, _ = self.model.load_state_dict(filtered, strict=False)
-            aux_missing = [k for k in missing if "auxiliary_layer" in k]
+            aux_missing   = [k for k in missing if "auxiliary_layer" in k]
             other_missing = [k for k in missing if "auxiliary_layer" not in k]
             if other_missing:
                 print(f"[AuxCalib] WARNING: unexpected missing keys: {other_missing}")
-            print(f"[AuxCalib] Loaded Phase 2 checkpoint. "
-                  f"auxiliary_layer keys initialised fresh: {len(aux_missing)}")
+            print(f"[AuxCalib] Loaded Phase 2 checkpoint — "
+                  f"{len(aux_missing)} auxiliary_layer keys initialised fresh.")
 
         # Freeze everything except the auxiliary layer.
         for name, param in self.model.named_parameters():

@@ -208,10 +208,10 @@ def build_parser():
     parser = ArgumentParser(description="Train multi-task model")
 
     # ── Phase 1 (pretrain) data — chaos_and_clues dataset ────────────────────
-    p1_train_csv = os.path.join(BASE_DIR, "../chaos_and_clues/train.csv")
-    p1_img_dir   = os.path.join(BASE_DIR, "../chaos_and_clues/Images")
-    p1_mask_dir  = os.path.join(BASE_DIR, "../chaos_and_clues/GroundTruthMasks")
-    p1_vec_dir   = os.path.join(BASE_DIR, "../chaos_and_clues/Vectors")
+    p1_train_csv = os.path.join(BASE_DIR, "../skincancer_full/train.csv")
+    p1_img_dir   = os.path.join(BASE_DIR, "../skincancer_full/Images")
+    p1_mask_dir  = os.path.join(BASE_DIR, "../skincancer_full/GroundTruthMasks")
+    p1_vec_dir   = os.path.join(BASE_DIR, "../skincancer_full/Vectors")
 
     # ── Phase 2 (finetune) data — Annotated_data with diagnosis labels ─────────
     p2_train_csv = os.path.join(BASE_DIR, "../Annotated_data/train.csv")
@@ -303,6 +303,14 @@ def build_parser():
     parser.add_argument("--wandb_entity", type=str, default=None)
     parser.add_argument("--wandb_offline", action="store_true")
     parser.add_argument("--wandb_run_name", type=str, default=None)
+    parser.add_argument(
+        "--ablation",
+        type=str,
+        default=None,
+        help="Ablation variant name (e.g. 'no_chaos'). When set, checkpoints go to "
+             "checkpoints/ablation/{ablation}/{phase}/{backbone} and the best-run "
+             "registry is skipped so all variants are preserved.",
+    )
 
     return parser
 
@@ -490,6 +498,8 @@ def build_datamodule(args, phase):
 
 
 def build_checkpoint_dir(args, phase):
+    if getattr(args, "ablation", None):
+        return os.path.join(BASE_DIR, "checkpoints", "ablation", args.ablation, phase, args.backbone_name)
     return os.path.join(BASE_DIR, "checkpoints", phase, args.backbone_name)
 
 
@@ -654,22 +664,24 @@ def run_phase(args, phase, phase1_ckpt=None):
         torch.save(best_checkpoint["state_dict"], best_pth_path)
         print(f"Exported best model weights to: {best_pth_path}")
 
-        if phase == "pretrain":
-            score = trainer.callback_metrics.get("pretrain_score", 0.0)
-            score = float(score.item() if hasattr(score, "item") else score)
-            _maybe_update_best(
-                phase="pretrain", backbone=run_args.backbone_name,
-                metric_value=score, higher_is_better=True,
-                metric_name="pretrain_score", run_id=run_id, ckpt_path=best_pth_path,
-            )
-        elif phase == "finetune":
-            val_acc = trainer.callback_metrics.get("val_diag_acc", 0.0)
-            val_acc = float(val_acc.item() if hasattr(val_acc, "item") else val_acc)
-            _maybe_update_best(
-                phase="finetune", backbone=run_args.backbone_name,
-                metric_value=val_acc, higher_is_better=True,
-                metric_name="val_diag_acc", run_id=run_id, ckpt_path=best_pth_path,
-            )
+        # Ablation runs keep their own checkpoint; skip the cross-run best registry.
+        if not getattr(run_args, "ablation", None):
+            if phase == "pretrain":
+                score = trainer.callback_metrics.get("pretrain_score", 0.0)
+                score = float(score.item() if hasattr(score, "item") else score)
+                _maybe_update_best(
+                    phase="pretrain", backbone=run_args.backbone_name,
+                    metric_value=score, higher_is_better=True,
+                    metric_name="pretrain_score", run_id=run_id, ckpt_path=best_pth_path,
+                )
+            elif phase == "finetune":
+                val_acc = trainer.callback_metrics.get("val_diag_acc", 0.0)
+                val_acc = float(val_acc.item() if hasattr(val_acc, "item") else val_acc)
+                _maybe_update_best(
+                    phase="finetune", backbone=run_args.backbone_name,
+                    metric_value=val_acc, higher_is_better=True,
+                    metric_name="val_diag_acc", run_id=run_id, ckpt_path=best_pth_path,
+                )
     else:
         print("No best checkpoint was recorded, skipping best.ckpt export.")
 
