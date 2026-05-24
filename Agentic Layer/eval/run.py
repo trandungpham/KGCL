@@ -59,7 +59,7 @@ def encode_records(
     image_dir: Path,
     checkpoint: Path,
     cache_dir: Path,
-    backbone_name: str = "convnext_base",
+    backbone_name: Optional[str] = None,
     image_col: str = "image",
     image_ext: str = ".jpg",
     force: bool = False,

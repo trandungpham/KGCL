@@ -56,55 +56,89 @@ class PerceptionModel:
     def __init__(
         self,
         checkpoint: Union[str, Path],
-        backbone_name: str = "convnext_base",
+        backbone_name: Optional[str] = None,
         device: Optional[str] = None,
-        img_size: int = 224,
+        img_size: Optional[int] = None,
         clue_thresholds: Optional[Sequence[float]] = None,
-        use_agentic_aux: bool = True,
+        use_agentic_aux: Optional[bool] = None,
+        num_aux_agents:       Optional[int] = None,
+        aux_agent_hidden_dim: Optional[int] = None,
     ):
         cg = _import_cgcl()
         self._cg = cg
 
+        from .checkpoint_inspect import inspect_checkpoint
+        ckpt_path = Path(checkpoint)
+        cfg = inspect_checkpoint(ckpt_path)
+
+        # Caller-supplied arguments override the inspector. The inspector
+        # is the source of truth otherwise so a ResNet50 ckpt does not
+        # crash trying to build a ConvNeXt, and a Phase 2 ckpt does not
+        # crash trying to materialise an auxiliary layer that isn't there.
+        backbone_name        = backbone_name        or cfg.backbone_name
+        img_size             = img_size             or cfg.img_size
+        use_agentic_aux      = (use_agentic_aux      if use_agentic_aux      is not None else cfg.use_agentic_aux)
+        num_aux_agents       = num_aux_agents       or cfg.num_aux_agents
+        aux_agent_hidden_dim = aux_agent_hidden_dim or cfg.aux_agent_hidden_dim
+        for w in cfg.warnings:
+            print(f"[PerceptionModel] {w}")
+
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.img_size = img_size
+        self.checkpoint_config = cfg
 
-        ckpt_path = Path(checkpoint)
-        if not ckpt_path.exists():
-            raise FileNotFoundError(f"checkpoint not found: {ckpt_path}")
+        # Build the matching MultiTaskNet directly and load weights into
+        # it. This avoids the Phase 3 / Phase 2 module guess-and-catch.
+        # ``out_indices`` differs per backbone family — ConvNeXt and Swin
+        # only have 4 stages, ResNet and EfficientNet have 5 — so it must
+        # come from the inspector, not from CGCL's default.
+        self.model = cg["MultiTaskNet"](
+            backbone_name=backbone_name,
+            pretrained=False,
+            num_clues=cfg.num_clues,
+            num_chaos=cfg.num_chaos,
+            num_diag=cfg.num_diag,
+            out_indices=cfg.out_indices,
+            use_agentic_aux=use_agentic_aux,
+            num_aux_agents=num_aux_agents,
+            aux_agent_hidden_dim=aux_agent_hidden_dim,
+            img_size=img_size,
+        )
 
-        # Prefer Phase 3 module (PerConceptAuxiliaryHub is present); fall
-        # back to Phase 2 (clue_confidence comes from prediction margin).
-        try:
-            self.module = cg["AuxiliaryCalibrationModule"](
-                backbone_name=backbone_name,
-                pretrained=False,
-                phase2_ckpt=str(ckpt_path),
-                img_size=img_size,
-            )
-            self._is_phase3 = True
-        except Exception:
-            self.module = cg["FinetuneModule"].load_from_checkpoint(
-                str(ckpt_path), map_location=self.device,
-            )
-            self._is_phase3 = False
+        import torch as _torch
+        raw = _torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+        sd = raw.get("state_dict", raw) if isinstance(raw, dict) else raw
+        filtered = {
+            (k[len("model."):] if k.startswith("model.") else k): v
+            for k, v in sd.items()
+        }
+        missing, unexpected = self.model.load_state_dict(filtered, strict=False)
+        critical_missing = [k for k in missing if not k.startswith("auxiliary_layer.")]
+        if critical_missing:
+            print(f"[PerceptionModel] missing keys (non-auxiliary): {critical_missing[:8]}"
+                  + (" ..." if len(critical_missing) > 8 else ""))
+        if unexpected:
+            print(f"[PerceptionModel] unexpected keys: {unexpected[:8]}"
+                  + (" ..." if len(unexpected) > 8 else ""))
 
-        self.module.eval()
-        self.module.to(self.device)
-        self.model = self.module.model
         self.model._run_diagnosis_head = True
+        self.model.eval()
+        self.model.to(self.device)
+        self.module = None  # kept for backwards compatibility; nobody reads it
+        self._is_phase3 = use_agentic_aux
 
         if clue_thresholds is not None:
             thresholds = torch.as_tensor(clue_thresholds, dtype=torch.float32)
-        elif hasattr(self.module, "clue_thresholds"):
-            thresholds = self.module.clue_thresholds.detach().clone().float()
+        elif cfg.has_clue_thresholds and cfg.clue_thresholds:
+            thresholds = torch.as_tensor(cfg.clue_thresholds, dtype=torch.float32)
         elif hasattr(self.model, "clue_thresholds"):
             thresholds = self.model.clue_thresholds.detach().clone().float()
         else:
-            thresholds = torch.full((len(cg["CLUES_NAMES"]),), 0.5)
+            thresholds = torch.full((cfg.num_clues,), 0.5)
         self.clue_thresholds = thresholds.cpu()
 
-        self.clue_names = list(cg["CLUES_NAMES"])
-        self.chaos_names = list(cg["CHAOS_LABELS"])
+        self.clue_names = list(cg["CLUES_NAMES"])[: cfg.num_clues]
+        self.chaos_names = list(cg["CHAOS_LABELS"])[: cfg.num_chaos]
 
     # ------------------------------------------------------------------
     # Public
@@ -262,15 +296,17 @@ def perception_to_record(
 def predict_record(
     image_path: Union[str, Path],
     checkpoint: Union[str, Path],
-    backbone_name: str = "convnext_base",
+    backbone_name: Optional[str] = None,
     device: Optional[str] = None,
-    img_size: int = 224,
+    img_size: Optional[int] = None,
 ) -> PerceptionRecord:
     """
     One-shot convenience: load the model, run on one image, drop the model.
 
-    For batch use, instantiate :class:`PerceptionModel` once and call
-    ``predict_batch`` instead.
+    ``backbone_name`` / ``img_size`` default to whatever
+    :func:`agentic_layer.perception.checkpoint_inspect.inspect_checkpoint`
+    recovers from the checkpoint, so callers do not have to know the
+    variant up front.
     """
     model = PerceptionModel(
         checkpoint=checkpoint,

@@ -127,15 +127,50 @@ Encodes the train split with the Phase 3 model and builds the index +
 sidecar parquet + manifest. The build CLI runs a self-neighbour sanity
 check at the end and exits 2 on failure.
 
+`--backbone_name` and `--img_size` are auto-detected from the
+checkpoint (see §3.1), so the minimum invocation is:
+
 ```bash
 python -m agentic_layer.retrieval.build_index \
-    --corpus_csv   "Agentic Layer/data/splits/lesion_grouped/train.csv" \
-    --image_dir    Annotated_data/Images \
-    --checkpoint   CGCL/checkpoints/calibrate/convnext_base/best.ckpt \
-    --backbone_name convnext_base \
-    --img_size     224 \
-    --batch_size   16
+    --corpus_csv  "Agentic Layer/data/splits/lesion_grouped/train.csv" \
+    --image_dir   Annotated_data/Images \
+    --checkpoint  CGCL/checkpoints/calibrate/convnext_base/best.ckpt \
+    --batch_size  16
 ```
+
+Pass `--backbone_name` / `--img_size` only when you want to override the
+detected values.
+
+### 3.1 Inspect a checkpoint manually
+
+Each model variant (ResNet50, ConvNeXt, EfficientNet, Swin) and each
+training run (different `num_aux_agents` / `aux_agent_hidden_dim`)
+produces a different architecture. The inspector reads the saved
+state-dict and tells you exactly what's needed to instantiate it —
+useful when a load fails or before mixing checkpoints across runs.
+
+```bash
+python -m agentic_layer.perception.checkpoint_inspect \
+    CGCL/checkpoints/calibrate/convnext_base/best.ckpt
+```
+
+Sample output:
+
+```
+checkpoint:   CGCL/checkpoints/calibrate/convnext_base/best.ckpt
+phase:        calibrate
+backbone:     convnext_base
+last_dim:     1024
+num_clues:    9
+num_chaos:    2
+img_size:     224
+use_agentic_aux:      True
+num_aux_agents:       4
+aux_agent_hidden_dim: 256
+clue_thresholds:      present
+```
+
+Add `--json` for machine-readable output (used by other scripts).
 
 Artefacts land under `Agentic Layer/retrieval/index/`:
 
@@ -166,7 +201,7 @@ from agentic_layer.perception.inference import PerceptionModel
 
 model = PerceptionModel(
     checkpoint='CGCL/checkpoints/calibrate/convnext_base/best.ckpt',
-    backbone_name='convnext_base',
+    # backbone_name/img_size auto-detected; override only if needed.
 )
 cache = Path('Agentic Layer/eval/records')
 cache.mkdir(parents=True, exist_ok=True)
@@ -297,7 +332,6 @@ from agentic_layer.retrieval import load_index
 
 model     = PerceptionModel(
     checkpoint='CGCL/checkpoints/calibrate/convnext_base/best.ckpt',
-    backbone_name='convnext_base',
 )
 retriever = load_index()
 loop      = AgentLoop(
@@ -408,7 +442,8 @@ reproduce a result end-to-end:
 | Split | `python -m agentic_layer.data.lesion_split --annotations Annotated_data/annotations_index.csv --metadata Dataprocess/Metadata.csv --out "Agentic Layer/data/splits/lesion_grouped"` |
 | Leak  | `python -m agentic_layer.data.leakage_check --train .../train.csv --val .../val.csv --test .../test.csv` |
 | Path  | `python -m agentic_layer.data.pathology_subset --input .../test.csv --output .../test_marked.csv` |
-| Index | `python -m agentic_layer.retrieval.build_index --corpus_csv .../train.csv --image_dir Annotated_data/Images --checkpoint .../best.ckpt --backbone_name convnext_base` |
+| Inspect | `python -m agentic_layer.perception.checkpoint_inspect <ckpt>` |
+| Index | `python -m agentic_layer.retrieval.build_index --corpus_csv .../train.csv --image_dir Annotated_data/Images --checkpoint .../best.ckpt` |
 | Calib | `python -m agentic_layer.eval.calibrate_aggregator --val_csv .../val.csv --records_dir "Agentic Layer/eval/records" --out "Agentic Layer/eval/calibration.json"` |
 | Eval  | `python -m agentic_layer.eval.run --train_csv .../train.csv --val_csv .../val.csv --test_csv .../test_marked.csv --image_dir Annotated_data/Images --checkpoint .../best.ckpt --out_dir "Agentic Layer/eval/results/full"` |
 | View  | `open "Agentic Layer/docs/trace_viewer.html"` |

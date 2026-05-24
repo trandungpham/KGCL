@@ -65,9 +65,9 @@ def encode_corpus(
     corpus_csv: Path,
     image_dir: Path,
     checkpoint: Path,
-    backbone_name: str = "convnext_base",
+    backbone_name: Optional[str] = None,
     device: Optional[str] = None,
-    img_size: int = 224,
+    img_size: Optional[int] = None,
     batch_size: int = 16,
     label_col: str = "binary_label",
     image_col: str = "image",
@@ -232,8 +232,10 @@ def _cli(argv=None):
     parser.add_argument("--corpus_csv",    required=True, type=Path)
     parser.add_argument("--image_dir",     required=True, type=Path)
     parser.add_argument("--checkpoint",    required=True, type=Path)
-    parser.add_argument("--backbone_name", default="convnext_base")
-    parser.add_argument("--img_size",      type=int, default=224)
+    parser.add_argument("--backbone_name", default=None,
+                        help="Override the inspector's auto-detected backbone")
+    parser.add_argument("--img_size",      type=int, default=None,
+                        help="Override the inspector's auto-detected img_size")
     parser.add_argument("--batch_size",    type=int, default=16)
     parser.add_argument("--device",        default=None)
     parser.add_argument("--index_path",    type=Path, default=DEFAULT_INDEX_PATH)
