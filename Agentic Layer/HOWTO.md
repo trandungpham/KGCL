@@ -331,6 +331,81 @@ The report is written to `<out_dir>/report.json` and includes:
 python -m agentic_layer.eval.run ... --force_encode
 ```
 
+### 6.4 Sweep every backbone at once
+
+Use `eval.run_all_backbones` to evaluate every backbone checkpoint
+side-by-side. The sweep:
+
+* discovers checkpoints by glob (default `CGCL/checkpoints/calibrate/*/best.ckpt`)
+  or via an explicit `--checkpoints` list,
+* gives each backbone its **own** perception cache and FAISS index (the
+  embedding dimension differs across backbones, so they cannot share),
+* runs the full `eval.run` pipeline per backbone,
+* aggregates everything into a comparison CSV + JSON.
+
+Auto-discovery — train every backbone first, then sweep:
+
+```bash
+python -m agentic_layer.eval.run_all_backbones \
+    --train_csv "Agentic Layer/data/splits/existing/train.csv" \
+    --val_csv   "Agentic Layer/data/splits/existing/val.csv" \
+    --test_csv  "Agentic Layer/data/splits/existing/test.csv" \
+    --image_dir Annotated_data/Images \
+    --out_dir   "Agentic Layer/eval/results/all_backbones"
+```
+
+Explicit list (handy when checkpoints live in non-standard places):
+
+```bash
+python -m agentic_layer.eval.run_all_backbones \
+    --train_csv "Agentic Layer/data/splits/existing/train.csv" \
+    --val_csv   "Agentic Layer/data/splits/existing/val.csv" \
+    --test_csv  "Agentic Layer/data/splits/existing/test.csv" \
+    --image_dir Annotated_data/Images \
+    --out_dir   "Agentic Layer/eval/results/all_backbones" \
+    --checkpoints \
+        CGCL/checkpoints/calibrate/resnet50/best.ckpt \
+        CGCL/checkpoints/calibrate/convnext_base/best.ckpt \
+        CGCL/checkpoints/calibrate/efficientnet_b3/best.ckpt \
+        CGCL/checkpoints/calibrate/swin_base_patch4_window7_224/best.ckpt \
+    --names resnet50 convnext_base efficientnet_b3 swin_base
+```
+
+Output layout:
+
+```
+Agentic Layer/eval/results/all_backbones/
+├── comparison.csv                       — flat one-row-per-(backbone, baseline)
+├── comparison.json                      — full nested results
+├── resnet50/
+│   ├── records/                         — per-backbone perception cache
+│   ├── retrieval_index/
+│   │   ├── faiss.index
+│   │   ├── sidecar.parquet
+│   │   └── manifest.json
+│   └── report.json                      — eval.run output for this backbone
+├── convnext_base/...
+├── efficientnet_b3/...
+└── swin_base/...
+```
+
+The CSV is the comparison view — open in any spreadsheet to compare
+B1-B7 across backbones (AUROC + bootstrap CI, sens @ spec 80/90/95,
+ECE, balanced accuracy, abstain rate).
+
+Useful flags:
+
+| Flag | Effect |
+| ---- | ------ |
+| `--no_llm`        | Skip B6/B7/ablations on every backbone — deterministic baselines only. |
+| `--force_encode`  | Re-encode every backbone's perception cache (slow). |
+| `--force_index`   | Rebuild every backbone's FAISS index even if cached. |
+| `--no_sanity`     | Skip the self-neighbour sanity check after each index build. |
+
+One failing backbone does **not** abort the sweep — the offender lands
+in `comparison.csv` with `status=failed` and an error string, and the
+rest of the table is still produced.
+
 ---
 
 ## 7. Run the agentic loop on one image (smoke test)
@@ -464,4 +539,5 @@ reproduce a result end-to-end:
 | Index | `python -m agentic_layer.retrieval.build_index --corpus_csv "Agentic Layer/data/splits/existing/train.csv" --image_dir Annotated_data/Images --checkpoint .../best.ckpt` |
 | Calib | `python -m agentic_layer.eval.calibrate_aggregator --val_csv "Agentic Layer/data/splits/existing/val.csv" --records_dir "Agentic Layer/eval/records" --out "Agentic Layer/eval/calibration.json"` |
 | Eval  | `python -m agentic_layer.eval.run --train_csv "Agentic Layer/data/splits/existing/train.csv" --val_csv "Agentic Layer/data/splits/existing/val.csv" --test_csv "Agentic Layer/data/splits/existing/test.csv" --image_dir Annotated_data/Images --checkpoint .../best.ckpt --out_dir "Agentic Layer/eval/results/full"` |
+| All BB | `python -m agentic_layer.eval.run_all_backbones --train_csv "Agentic Layer/data/splits/existing/train.csv" --val_csv "Agentic Layer/data/splits/existing/val.csv" --test_csv "Agentic Layer/data/splits/existing/test.csv" --image_dir Annotated_data/Images --out_dir "Agentic Layer/eval/results/all_backbones"` |
 | View  | `open "Agentic Layer/docs/trace_viewer.html"` |
