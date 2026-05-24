@@ -2,17 +2,6 @@
 Annotations/
 ISIC Images/
 Dataprocess/
-CGCL/__pycache__/
-Agentic Layer/__pycache__/
-Agentic Layer/agent/__pycache__/
-Agentic Layer/data/__pycache__/
-Agentic Layer/eval/__pycache__/
-
-CGCL/checkpoints/
-CGCL/datasets/__pycache__/
-CGCL/models/__pycache__/
-CGCL/models/backbones/__pycache__/
-CGCL/models/CGCL/__pycache__/
 Annotated_data/
 CGCL/logs/
 command.txt
@@ -20,5 +9,9 @@ command.txt
 skincancer_full/
 chaos_and_clues/
 wandb/
+*/__pycache__/
+*.pyc
+agentic_layer
+
 # Alternatively, use quotes for paths with spaces:
 # "ISIC Images/"

@@ -70,13 +70,22 @@ class Retriever:
 
     def __init__(
         self,
-        index_path:    Path = DEFAULT_INDEX_PATH,
-        sidecar_path:  Path = DEFAULT_SIDECAR_PATH,
-        manifest_path: Path = DEFAULT_MANIFEST_PATH,
+        index_path:    Optional[Path] = None,
+        sidecar_path:  Optional[Path] = None,
+        manifest_path: Optional[Path] = None,
         clue_names:    Optional[Sequence[str]] = None,
         chaos_names:   Optional[Sequence[str]] = None,
     ):
+        # Late-binding: read the module-level defaults at *call* time, not
+        # at function-definition time. Without this, a caller that has
+        # rebound ``DEFAULT_INDEX_PATH`` (e.g. ``run_all_backbones``) is
+        # ignored because Python captured the original Path in the default
+        # arg slot when the class body was evaluated.
         import faiss
+        index_path    = Path(index_path)    if index_path    is not None else DEFAULT_INDEX_PATH
+        sidecar_path  = Path(sidecar_path)  if sidecar_path  is not None else DEFAULT_SIDECAR_PATH
+        manifest_path = Path(manifest_path) if manifest_path is not None else DEFAULT_MANIFEST_PATH
+
         if not index_path.exists():
             raise FileNotFoundError(f"FAISS index missing: {index_path}")
         if not sidecar_path.exists():
@@ -173,11 +182,16 @@ class Retriever:
 
 # ----------------------------------------------------------------------
 def load_index(
-    index_path:    Path = DEFAULT_INDEX_PATH,
-    sidecar_path:  Path = DEFAULT_SIDECAR_PATH,
-    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+    index_path:    Optional[Path] = None,
+    sidecar_path:  Optional[Path] = None,
+    manifest_path: Optional[Path] = None,
 ) -> Retriever:
-    return Retriever(index_path=index_path, sidecar_path=sidecar_path, manifest_path=manifest_path)
+    # ``Retriever.__init__`` does the same None-aware late-binding.
+    return Retriever(
+        index_path=index_path,
+        sidecar_path=sidecar_path,
+        manifest_path=manifest_path,
+    )
 
 
 def retrieve(

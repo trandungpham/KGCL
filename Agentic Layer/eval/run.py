@@ -168,6 +168,9 @@ def run(
     loop_config:       Optional[LoopConfig] = None,
     cache_subdir: str = "records",
     force_encode: bool = False,
+    index_path:    Optional[Path] = None,
+    sidecar_path:  Optional[Path] = None,
+    manifest_path: Optional[Path] = None,
 ) -> Dict:
     out_dir = Path(out_dir)
     cache_dir = out_dir / cache_subdir
@@ -189,7 +192,11 @@ def run(
     y_train = _to_y(train_df)
     y_test  = _to_y(test_df)
 
-    retriever = load_index()
+    retriever = load_index(
+        index_path=index_path,
+        sidecar_path=sidecar_path,
+        manifest_path=manifest_path,
+    )
 
     primary = _evaluate_baselines(
         train_records, y_train, test_records, y_test,

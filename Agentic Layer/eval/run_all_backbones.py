@@ -144,19 +144,10 @@ def run_one_backbone(
     else:
         print(f"  reusing cached index at {index_path}")
 
-    # --- 2. Point the retrieval loader at this index --------------------
-    # ``eval.run.run`` calls ``retrieval.retrieve.load_index()`` with no
-    # arguments and that function defaults to DEFAULT_INDEX_PATH. We
-    # temporarily monkey-patch those defaults so the sweep stays
-    # leakage-safe and each backbone sees only its own corpus.
-    from ..retrieval import retrieve as retrieve_mod
-    saved = (retrieve_mod.DEFAULT_INDEX_PATH,
-             retrieve_mod.DEFAULT_SIDECAR_PATH,
-             retrieve_mod.DEFAULT_MANIFEST_PATH)
-    retrieve_mod.DEFAULT_INDEX_PATH    = index_path
-    retrieve_mod.DEFAULT_SIDECAR_PATH  = sidecar_path
-    retrieve_mod.DEFAULT_MANIFEST_PATH = manifest_path
-
+    # --- 2. Run the per-backbone evaluation ----------------------------
+    # The per-backbone index path is passed explicitly through ``run`` so
+    # each backbone sees only its own corpus (no monkey-patching, no
+    # cross-backbone leakage).
     try:
         report = run(
             train_csv=train_csv, val_csv=val_csv, test_csv=test_csv,
@@ -168,6 +159,9 @@ def run_one_backbone(
             loop_config=loop_config,
             cache_subdir="records",
             force_encode=force_encode,
+            index_path=index_path,
+            sidecar_path=sidecar_path,
+            manifest_path=manifest_path,
         )
         report["status"] = "ok"
     except Exception as exc:
@@ -177,12 +171,6 @@ def run_one_backbone(
             "traceback": traceback.format_exc(),
         }
         print(f"  FAILED: {report['error']}", file=sys.stderr)
-    finally:
-        # Restore the module defaults so a subsequent caller in the same
-        # interpreter session isn't pinned to the last backbone's index.
-        retrieve_mod.DEFAULT_INDEX_PATH    = saved[0]
-        retrieve_mod.DEFAULT_SIDECAR_PATH  = saved[1]
-        retrieve_mod.DEFAULT_MANIFEST_PATH = saved[2]
 
     report["tag"] = tag
     report["checkpoint"] = str(checkpoint)
