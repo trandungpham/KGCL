@@ -1,178 +1,179 @@
 """
-Evaluation metrics for the verification layer (README §5).
+Metrics for the disagreement-gated framework.
 
-Inputs are uniformly:
+Every metric is computed over a flat ``[N, T]`` view where N is the
+number of images and T = num_concepts (11 here: 9 clues + 2 chaos).
 
-  * ``y_pred_present``  — [N, K] int 0/1, raw clue predictions
-  * ``y_truth_present`` — [N, K] int 0/1, ground-truth clue annotations
-  * ``y_pred_status``   — [N, K] str  "confirmed"/"flagged"/"downgraded"
-                          (one per (image, clue) cell)
-  * ``raw_confidence``  — [N, K] float in [0, 1]
-  * ``adjusted_confidence`` — [N, K] float in [0, 1]
-  * ``case_abstain``    — [N]   bool
+Conventions:
 
-For chaos: pass the chaos analogues. For diagnosis-level metrics see
-:func:`stage_d_flag_precision`.
-
-Per-clue F1 / flag precision / flag recall are reported per clue *and*
-macro-averaged — the test split is small and aggregating hides per-clue
-behaviour (README §5.6).
+* ``y_prob``     [N, T] float in [0, 1] — fused predicted probabilities.
+* ``y_truth``    [N, T] int {0, 1}     — ground-truth presence.
+* ``thresholds`` [T]    float in [0, 1] — per-concept decision threshold
+  (defaults to 0.5).
+* ``mask``       [N, T] bool           — which (image, concept) cells to
+  include. Used for the disagree-subset slice and selective curves.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 
-# ----------------------------------------------------------------------
 def _f1(tp: int, fp: int, fn: int) -> float:
-    return float((2 * tp) / (2 * tp + fp + fn)) if (2 * tp + fp + fn) > 0 else float("nan")
+    denom = (2 * tp + fp + fn)
+    return float((2 * tp) / denom) if denom > 0 else float("nan")
 
 
-def per_clue_f1(
-    y_pred_present:  np.ndarray,
-    y_truth_present: np.ndarray,
-    clue_names:      Sequence[str],
+# ----------------------------------------------------------------------
+def per_concept_f1(
+    y_prob:    np.ndarray,
+    y_truth:   np.ndarray,
+    concept_names: Sequence[str],
     *,
-    confirmed_only_mask: np.ndarray | None = None,
+    thresholds: Optional[np.ndarray] = None,
+    mask:       Optional[np.ndarray] = None,
 ) -> Dict[str, float]:
-    """
-    Per-clue F1 between predicted presence and truth.
+    """Return ``{concept_name: f1, ..., "__macro__": macro_f1}``."""
+    if thresholds is None:
+        thresholds = np.full(len(concept_names), 0.5, dtype=np.float32)
+    y_pred = (y_prob >= np.asarray(thresholds)[None, :]).astype(int)
 
-    When ``confirmed_only_mask`` is provided ([N, K] bool), only cells
-    where the agent left the clue ``confirmed`` are counted. That is the
-    "F1 after flagging" view from README §5.2.
-    """
     out: Dict[str, float] = {}
-    for k, name in enumerate(clue_names):
-        if confirmed_only_mask is not None:
-            keep = confirmed_only_mask[:, k].astype(bool)
-        else:
-            keep = np.ones(y_pred_present.shape[0], dtype=bool)
+    for t, name in enumerate(concept_names):
+        keep = mask[:, t] if mask is not None else np.ones(y_prob.shape[0], dtype=bool)
         if keep.sum() == 0:
             out[name] = float("nan"); continue
-        p = y_pred_present[keep, k].astype(int)
-        t = y_truth_present[keep, k].astype(int)
-        tp = int(((p == 1) & (t == 1)).sum())
-        fp = int(((p == 1) & (t == 0)).sum())
-        fn = int(((p == 0) & (t == 1)).sum())
+        p = y_pred[keep, t]; truth = y_truth[keep, t]
+        tp = int(((p == 1) & (truth == 1)).sum())
+        fp = int(((p == 1) & (truth == 0)).sum())
+        fn = int(((p == 0) & (truth == 1)).sum())
         out[name] = _f1(tp, fp, fn)
-    out["__macro__"] = float(np.nanmean([v for v in out.values() if not np.isnan(v)]))
+    valid = [v for v in out.values() if not np.isnan(v)]
+    out["__macro__"] = float(np.mean(valid)) if valid else float("nan")
     return out
 
 
-# ----------------------------------------------------------------------
-def flag_precision(
-    y_pred_status:   np.ndarray,
-    y_pred_present:  np.ndarray,
-    y_truth_present: np.ndarray,
-) -> Dict[str, float]:
-    """
-    Of the (image, clue) cells the agent flagged or downgraded, what
-    fraction were actually wrong?
-
-    A prediction is "wrong" if y_pred_present[i,k] != y_truth_present[i,k].
-    """
-    flagged_mask = np.isin(y_pred_status, ("flagged", "downgraded"))
-    wrong_mask   = y_pred_present != y_truth_present
-    n_flag = int(flagged_mask.sum())
-    n_flag_and_wrong = int((flagged_mask & wrong_mask).sum())
-    n_wrong = int(wrong_mask.sum())
-    return {
-        "flag_rate":          float(flagged_mask.mean()),
-        "n_flagged":          n_flag,
-        "n_wrong":            n_wrong,
-        "precision":          float(n_flag_and_wrong / n_flag) if n_flag else float("nan"),
-        "recall":             float(n_flag_and_wrong / n_wrong) if n_wrong else float("nan"),
-    }
-
-
-def flag_recall(y_pred_status, y_pred_present, y_truth_present) -> float:
-    return flag_precision(y_pred_status, y_pred_present, y_truth_present)["recall"]
+def macro_f1(*args, **kwargs) -> float:
+    return per_concept_f1(*args, **kwargs)["__macro__"]
 
 
 # ----------------------------------------------------------------------
 def expected_calibration_error(
-    confidences:  np.ndarray,   # [N, K] in [0, 1]
-    correctness:  np.ndarray,   # [N, K] {0, 1}
-    n_bins: int = 15,
+    y_prob: np.ndarray, y_truth: np.ndarray, n_bins: int = 15,
+    mask:   Optional[np.ndarray] = None,
 ) -> float:
-    """Equal-width-bin ECE over flattened (image, clue) cells."""
-    conf = np.asarray(confidences).reshape(-1).astype(np.float64)
-    correct = np.asarray(correctness).reshape(-1).astype(np.float64)
-    if conf.size == 0:
+    """Confidence here is ``max(p, 1-p)``; correctness is ``argmax == truth``."""
+    p = y_prob if mask is None else y_prob[mask]
+    t = y_truth if mask is None else y_truth[mask]
+    if p.size == 0:
         return float("nan")
-    bins = np.linspace(0.0, 1.0, n_bins + 1)
+    conf    = np.maximum(p, 1.0 - p).reshape(-1)
+    pred    = (p >= 0.5).astype(int).reshape(-1)
+    correct = (pred == t.reshape(-1)).astype(np.float64)
+    bins = np.linspace(0.5, 1.0, n_bins + 1)
     ece = 0.0
     for lo, hi in zip(bins[:-1], bins[1:]):
-        mask = (conf >= lo) & (conf <= hi if hi == bins[-1] else conf < hi)
-        if not mask.any():
-            continue
-        ece += (mask.sum() / conf.size) * abs(conf[mask].mean() - correct[mask].mean())
+        m = (conf >= lo) & (conf <= hi if hi == bins[-1] else conf < hi)
+        if not m.any(): continue
+        ece += (m.sum() / conf.size) * abs(conf[m].mean() - correct[m].mean())
     return float(ece)
 
 
-def brier_score(confidences: np.ndarray, correctness: np.ndarray) -> float:
-    c = np.asarray(confidences).reshape(-1).astype(np.float64)
-    t = np.asarray(correctness).reshape(-1).astype(np.float64)
-    if c.size == 0:
+def brier_score(y_prob: np.ndarray, y_truth: np.ndarray,
+                mask: Optional[np.ndarray] = None) -> float:
+    p = y_prob if mask is None else y_prob[mask]
+    t = y_truth if mask is None else y_truth[mask]
+    if p.size == 0:
         return float("nan")
-    return float(np.mean((c - t) ** 2))
+    return float(np.mean((p.reshape(-1) - t.reshape(-1).astype(np.float64)) ** 2))
 
 
 # ----------------------------------------------------------------------
-def selective_clue_f1_curve(
-    y_pred_present:  np.ndarray,
-    y_truth_present: np.ndarray,
-    adjusted_confidence: np.ndarray,
+def selective_f1_curve(
+    y_prob:    np.ndarray,
+    y_truth:   np.ndarray,
+    confidence: np.ndarray,
     *,
     coverage_grid: Sequence[float] = tuple(np.linspace(0.1, 1.0, 19)),
 ) -> List[Tuple[float, float]]:
-    """
-    Selective F1: at coverage c, keep the c-fraction of (image, clue)
-    cells with the highest adjusted confidence and compute micro-F1 on
-    those.
-    """
-    confs = adjusted_confidence.reshape(-1)
-    preds = y_pred_present.reshape(-1).astype(int)
-    truth = y_truth_present.reshape(-1).astype(int)
-
-    order = np.argsort(-confs)             # high confidence first
+    """Selective F1 vs coverage. Drops the lowest-confidence cells first."""
+    flat_pred = (y_prob >= 0.5).astype(int).reshape(-1)
+    flat_truth = y_truth.reshape(-1).astype(int)
+    flat_conf  = confidence.reshape(-1)
+    order = np.argsort(-flat_conf)
     n = len(order)
-    curve: List[Tuple[float, float]] = []
+    out: List[Tuple[float, float]] = []
     for cov in coverage_grid:
-        keep_n = max(1, int(round(cov * n)))
-        idx = order[:keep_n]
-        p = preds[idx]; t = truth[idx]
+        k = max(1, int(round(cov * n)))
+        idx = order[:k]
+        p, t = flat_pred[idx], flat_truth[idx]
         tp = int(((p == 1) & (t == 1)).sum())
         fp = int(((p == 1) & (t == 0)).sum())
         fn = int(((p == 0) & (t == 1)).sum())
-        curve.append((float(cov), _f1(tp, fp, fn)))
-    return curve
+        out.append((float(cov), _f1(tp, fp, fn)))
+    return out
 
 
 # ----------------------------------------------------------------------
-def stage_d_flag_precision(
-    case_abstain:    np.ndarray,   # [N] bool
-    diag_correct:    np.ndarray,   # [N] bool — diagnosis correct vs. truth
+def disagree_subset_metrics(
+    y_prob:     np.ndarray,
+    y_truth:    np.ndarray,
+    concept_names: Sequence[str],
+    disagree_mask: np.ndarray,
+) -> Dict[str, object]:
+    """
+    Metrics restricted to (image, concept) cells where the multi-task
+    and specialist disagreed. This is the LLM's headline domain.
+    """
+    support = disagree_mask.sum(axis=0)
+    f1 = per_concept_f1(y_prob, y_truth, concept_names, mask=disagree_mask)
+    return {
+        "support":    {n: int(s) for n, s in zip(concept_names, support)},
+        "support_total": int(disagree_mask.sum()),
+        "f1":         f1,
+    }
+
+
+# ----------------------------------------------------------------------
+def adjudication_rate(disagree_mask: np.ndarray, concept_names: Sequence[str]) -> Dict[str, object]:
+    """Fraction of (case, concept) cells that hit the adjudicator."""
+    N = disagree_mask.shape[0]
+    rate_per_concept = {
+        name: float(disagree_mask[:, t].mean())
+        for t, name in enumerate(concept_names)
+    }
+    cases_with_any = int((disagree_mask.any(axis=1)).sum())
+    return {
+        "overall_cell_rate":   float(disagree_mask.mean()),
+        "rate_per_concept":    rate_per_concept,
+        "cases_with_any_disagreement": cases_with_any,
+        "case_rate":           float(cases_with_any / N) if N else float("nan"),
+    }
+
+
+# ----------------------------------------------------------------------
+def abstention_informativeness(
+    y_prob:    np.ndarray,
+    y_truth:   np.ndarray,
+    abstain_mask: np.ndarray,
 ) -> Dict[str, float]:
     """
-    Of cases the verifier flagged at the case level (Stage D anomaly OR
-    aggregated flag floor breach), what fraction had a wrong perception
-    diagnosis?
+    Per the falsification criterion: per-concept error rate inside the
+    abstained cells should EXCEED the error rate inside non-abstained
+    cells. Returns both rates plus their difference.
     """
-    abstain = np.asarray(case_abstain, dtype=bool)
-    wrong   = ~np.asarray(diag_correct, dtype=bool)
-    n_abs = int(abstain.sum())
-    n_wrong_abs = int((abstain & wrong).sum())
+    pred = (y_prob >= 0.5).astype(int)
+    wrong = (pred != y_truth).astype(int)
+    abs_cells   = abstain_mask
+    kept_cells  = ~abstain_mask
+    err_abs  = float(wrong[abs_cells].mean()) if abs_cells.any() else float("nan")
+    err_kept = float(wrong[kept_cells].mean()) if kept_cells.any() else float("nan")
     return {
-        "case_flag_rate":        float(abstain.mean()),
-        "n_case_flagged":        n_abs,
-        "case_flag_precision":   float(n_wrong_abs / n_abs) if n_abs else float("nan"),
-        "n_wrong":               int(wrong.sum()),
-        "case_flag_recall":      float(n_wrong_abs / int(wrong.sum())) if wrong.any() else float("nan"),
-        "selective_diag_acc":    float((~abstain & ~wrong).sum() / max(1, int((~abstain).sum()))),
+        "err_rate_in_abstain":  err_abs,
+        "err_rate_in_kept":     err_kept,
+        "informativeness_gap":  (err_abs - err_kept) if not (np.isnan(err_abs) or np.isnan(err_kept)) else float("nan"),
+        "n_abstain":            int(abs_cells.sum()),
+        "n_kept":               int(kept_cells.sum()),
     }

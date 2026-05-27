@@ -96,3 +96,23 @@ class PerceptionRecord:
 
     def high_confidence_fired_clues(self, floor: float = 0.6) -> List[CluePrediction]:
         return [c for c in self.fired_clues() if c.confidence >= floor]
+
+    # ------------------------------------------------------------------
+    # 11-concept view used by the disagreement-gated framework: clues
+    # followed by chaos in a fixed order. p_multi[i] / conf_multi[i].
+    # ------------------------------------------------------------------
+    def concept_names(self) -> List[str]:
+        return [c.name for c in self.clues] + [c.name for c in self.chaos]
+
+    def p_multi_vector(self) -> List[float]:
+        return [c.raw_prob for c in self.clues] + [c.raw_prob for c in self.chaos]
+
+    def conf_multi_vector(self) -> List[float]:
+        return [c.confidence for c in self.clues] + [c.confidence for c in self.chaos]
+
+    def is_present_vector(self) -> List[bool]:
+        return [c.is_present for c in self.clues] + [c.is_present for c in self.chaos]
+
+    @property
+    def num_concepts(self) -> int:
+        return len(self.clues) + len(self.chaos)

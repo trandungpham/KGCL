@@ -1,11 +1,11 @@
 """
-LLM Verification Layer for Dermoscopic Chaos & Clues.
+Disagreement-Gated LLM Adjudication for Dermoscopic Chaos & Clues.
 
-A post-hoc auditor over a frozen perception model. The agent reads the
-model's structured outputs and emits a *verified perception record*: each
-clue prediction tagged ``confirmed`` / ``flagged`` / ``downgraded`` with a
-structured rationale. The agent never modifies the underlying diagnosis or
-clue/chaos logits.
+Two learned opinions per concept (multi-task perception model +
+single-concept binary specialist), compared via a per-concept
+disagreement gate. Agree-cases run through a deterministic weighted
+ensemble; disagree-cases trigger an LLM adjudicator that picks which
+opinion to trust, with a structured rationale.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

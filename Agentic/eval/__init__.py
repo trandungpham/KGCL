@@ -1,14 +1,16 @@
-"""Evaluation harness for the verification baselines V0-V7."""
+"""Evaluation harness for V0-V5 disagreement-gated adjudication."""
 
-from .metrics    import (
-    per_clue_f1, flag_precision, flag_recall, expected_calibration_error,
-    brier_score, selective_clue_f1_curve, stage_d_flag_precision,
-)
 from .bootstrap  import bootstrap_ci, BootstrapResult
+from .metrics    import (
+    per_concept_f1, macro_f1, expected_calibration_error, brier_score,
+    selective_f1_curve, disagree_subset_metrics, adjudication_rate,
+    abstention_informativeness,
+)
 
 __all__ = [
-    "per_clue_f1", "flag_precision", "flag_recall",
+    "per_concept_f1", "macro_f1",
     "expected_calibration_error", "brier_score",
-    "selective_clue_f1_curve", "stage_d_flag_precision",
+    "selective_f1_curve", "disagree_subset_metrics",
+    "adjudication_rate", "abstention_informativeness",
     "bootstrap_ci", "BootstrapResult",
 ]

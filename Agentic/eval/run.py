@@ -1,25 +1,21 @@
 """
-End-to-end evaluation driver for V0-V7 (README §6.11).
+End-to-end evaluation driver for V0-V5 (README §6.10).
 
-Pipeline
---------
-1. Load the held-out test split.
-2. Encode every test image once into a :class:`PerceptionRecord`
-   (cached as JSON under ``<out_dir>/records/``).
-3. Run each variant on every record. Each variant emits a
-   :class:`VerifiedRecord` with per-clue status, adjusted confidence,
-   and a case-level abstain flag.
-4. Score every variant:
-     * per-clue F1 (raw vs. confirmed-only) with bootstrap CIs,
-     * flag precision / recall,
-     * ECE + Brier on adjusted confidences,
-     * selective F1 vs. coverage curve,
-     * Stage D case-flag precision.
-5. Write per-image traces (one JSON per (variant, image)) and a single
-   ``report.json`` plus a flat ``comparison.csv``.
+Pipeline:
 
-LLM variants (V4-V7) need an :class:`LLMCallable`. The CLI accepts a
-``--no_llm`` flag that runs only V0-V3 so the pipeline is testable
+1. Cache perception records for every test image (one JSON per image).
+2. Cache specialist predictions for every test image (one CSV row per
+   image with 11 (prob, conf) pairs).
+3. Pack into [N, T] arrays.
+4. (Optionally) tune ensemble weights and gate thresholds on the val
+   split. If a frozen config is supplied, skip tuning and use it.
+5. Run V0-V5 on the test arrays.
+6. Score every variant; bootstrap macro F1, disagree-subset macro F1,
+   adjudication rate, abstention informativeness.
+7. Write ``report.json`` + ``comparison.csv``.
+
+LLM variants (V5) need an :class:`LLMCallable`. The CLI has a
+``--no_llm`` flag that runs only V0-V4 so the pipeline is testable
 without an LLM dependency.
 """
 
@@ -27,37 +23,36 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from dataclasses import asdict
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 
-from ..agent.aggregator import AggregatorConfig
-from ..agent.schema     import VerifiedRecord
-from ..agent.verifier   import LLMCallable, VerifierConfig
-from ..baselines        import (
-    v0_noop, v1_confidence_threshold, v2_rule_stage_a, v3_rule_stage_a_and_d,
-    v4_llm_stage_a, v5_llm_stage_d, v6_llm_full, v7_llm_full_plus_retrieval,
+from ..adjudicator.llm_client import LLMCallable
+from ..ensemble import (
+    DisagreementGate, GateConfig,
+    ensemble_agree, default_weights, tune_weights_brier, tune_thresholds,
+    EnsembleVariantResult, run_v0, run_v1, run_v2, run_v3, run_v4, run_v5,
+    V5Config,
 )
-from ..data.binary_label_map import to_binary_idx
 from ..perception.inference  import PerceptionModel
 from ..perception.record     import PerceptionRecord
-from ..retrieval.retrieve    import Retriever, load_index
+from ..specialists.ensemble  import SpecialistEnsemble
 
 from .bootstrap import bootstrap_ci
 from .metrics   import (
-    brier_score, expected_calibration_error, flag_precision, per_clue_f1,
-    selective_clue_f1_curve, stage_d_flag_precision,
+    abstention_informativeness, adjudication_rate, brier_score,
+    disagree_subset_metrics, expected_calibration_error,
+    macro_f1, per_concept_f1, selective_f1_curve,
 )
 
 
 # ----------------------------------------------------------------------
-# Record cache
+# Caching
 # ----------------------------------------------------------------------
-def encode_records(
+def encode_perception(
     csv_path: Path, image_dir: Path, checkpoint: Path,
     cache_dir: Path, *, image_col: str = "image", image_ext: str = ".jpg",
     force: bool = False,
@@ -65,309 +60,310 @@ def encode_records(
     cache_dir.mkdir(parents=True, exist_ok=True)
     df = pd.read_csv(csv_path)
     model: Optional[PerceptionModel] = None
-    records: List[PerceptionRecord] = []
+    out: List[PerceptionRecord] = []
     for _, row in df.iterrows():
         image_id = str(row[image_col])
         cache = cache_dir / f"{image_id}.record.json"
         if cache.exists() and not force:
-            records.append(PerceptionRecord.from_json(cache.read_text()))
+            out.append(PerceptionRecord.from_json(cache.read_text()))
             continue
         if model is None:
             model = PerceptionModel(checkpoint=checkpoint)
         rec = model.predict(image_dir / f"{image_id}{image_ext}")
         cache.write_text(rec.to_json(indent=2))
-        records.append(rec)
-    return records, df
+        out.append(rec)
+    return out, df
+
+
+def encode_specialists(
+    csv_path: Path, image_dir: Path, specialist_dir: Path,
+    cache_dir: Path, *, image_col: str = "image", image_ext: str = ".jpg",
+    force: bool = False,
+):
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache = cache_dir / "specialist_predictions.parquet"
+    if cache.exists() and not force:
+        return pd.read_parquet(cache)
+    df = pd.read_csv(csv_path)
+    ensemble = SpecialistEnsemble(ckpt_dir=specialist_dir)
+    image_paths = [image_dir / f"{name}{image_ext}" for name in df[image_col].astype(str)]
+    batches = []
+    chunk = 16
+    for start in range(0, len(image_paths), chunk):
+        recs = ensemble.predict_batch(image_paths[start:start + chunk])
+        batches.extend(recs)
+    rows = []
+    for image_id, preds in zip(df[image_col].astype(str), batches):
+        row: Dict[str, object] = {"image": image_id}
+        for sp in preds:
+            row[f"prob:{sp.name}"] = sp.prob
+            row[f"conf:{sp.name}"] = sp.confidence
+            row[f"kind:{sp.name}"] = sp.kind
+        rows.append(row)
+    out = pd.DataFrame(rows)
+    out.to_parquet(cache, index=False)
+    return out
 
 
 # ----------------------------------------------------------------------
-# Ground-truth loaders for the 465-image dataset
-# ----------------------------------------------------------------------
-def load_clue_truth(df: pd.DataFrame, vector_dir: Path, clue_names: Sequence[str]) -> np.ndarray:
-    """[N, K] uint8 — load the npy vectors referenced by the CSV."""
-    out = np.zeros((len(df), len(clue_names)), dtype=np.uint8)
+def _pack(
+    records: Sequence[PerceptionRecord],
+    spec_df: pd.DataFrame,
+    concept_names: Sequence[str],
+    concept_kinds: Sequence[str],
+):
+    N, T = len(records), len(concept_names)
+    p_multi    = np.zeros((N, T), dtype=np.float64)
+    conf_multi = np.zeros((N, T), dtype=np.float64)
+    p_spec     = np.zeros((N, T), dtype=np.float64)
+    conf_spec  = np.zeros((N, T), dtype=np.float64)
+    diag_label = np.zeros(N, dtype=object)
+    diag_prob  = np.zeros(N, dtype=np.float64)
+    image_ids: List[str] = []
+    spec_by_id = {row["image"]: row for row in spec_df.to_dict("records")}
+
+    for i, rec in enumerate(records):
+        image_ids.append(rec.image_id)
+        p_multi[i, :]    = rec.p_multi_vector()
+        conf_multi[i, :] = rec.conf_multi_vector()
+        diag_label[i]    = rec.diag_label
+        diag_prob[i]     = rec.diag_prob_malignant
+        row = spec_by_id.get(rec.image_id)
+        if row is None:
+            p_spec[i, :] = np.nan; conf_spec[i, :] = np.nan
+            continue
+        for t, name in enumerate(concept_names):
+            v = row.get(f"prob:{name}", np.nan)
+            c = row.get(f"conf:{name}", np.nan)
+            p_spec[i, t]    = float(v) if v is not None else np.nan
+            conf_spec[i, t] = float(c) if c is not None else np.nan
+    return image_ids, p_multi, conf_multi, p_spec, conf_spec, diag_label, diag_prob
+
+
+def _load_clue_truth(df: pd.DataFrame, vector_dir: Path,
+                     n_clues: int) -> np.ndarray:
+    out = np.zeros((len(df), n_clues), dtype=np.uint8)
     for i, name in enumerate(df["vector_name"].astype(str)):
         path = vector_dir / name
         if not path.exists():
-            print(f"[load_clue_truth] missing vector: {path}", file=sys.stderr)
             continue
         v = np.load(path).astype(np.uint8)
         out[i, :len(v)] = v
     return out
 
 
-def load_chaos_truth(df: pd.DataFrame, chaos_cols=("structure_is_chaotic", "colour_is_chaotic")) -> np.ndarray:
-    out = np.zeros((len(df), len(chaos_cols)), dtype=np.uint8)
-    for j, col in enumerate(chaos_cols):
-        if col in df.columns:
-            out[:, j] = df[col].astype(bool).astype(np.uint8).to_numpy()
+def _load_chaos_truth(df: pd.DataFrame, chaos_names: Sequence[str]) -> np.ndarray:
+    out = np.zeros((len(df), len(chaos_names)), dtype=np.uint8)
+    for j, name in enumerate(chaos_names):
+        if name in df.columns:
+            out[:, j] = df[name].astype(bool).astype(np.uint8).to_numpy()
     return out
 
 
-def load_diagnosis_truth(df: pd.DataFrame, diagnosis_col: str = "diagnosis") -> np.ndarray:
-    return np.asarray(
-        [1 if to_binary_idx(d, strict=False) == 1 else 0 for d in df[diagnosis_col]],
-        dtype=np.uint8,
-    )
+def _truth_matrix(df: pd.DataFrame, vector_dir: Path,
+                  concept_names: Sequence[str], concept_kinds: Sequence[str]) -> np.ndarray:
+    n_clues = sum(1 for k in concept_kinds if k == "clue")
+    clue_truth  = _load_clue_truth(df, vector_dir, n_clues)
+    chaos_names = [n for n, k in zip(concept_names, concept_kinds) if k == "chaos"]
+    chaos_truth = _load_chaos_truth(df, chaos_names)
+    return np.concatenate([clue_truth, chaos_truth], axis=1)
 
 
 # ----------------------------------------------------------------------
-# Variant runner
-# ----------------------------------------------------------------------
-VariantFn = Callable[[PerceptionRecord], VerifiedRecord]
-
-
-def _stack_outputs(records: Sequence[PerceptionRecord],
-                   verified: Sequence[VerifiedRecord],
-                   clue_names: Sequence[str]):
-    """Pack the per-image VerifiedRecords into [N, K] arrays for metrics."""
-    N, K = len(records), len(clue_names)
-    pred_present = np.zeros((N, K), dtype=np.uint8)
-    pred_status  = np.full((N, K), "confirmed", dtype=object)
-    raw_conf     = np.zeros((N, K), dtype=np.float32)
-    adj_conf     = np.zeros((N, K), dtype=np.float32)
-    diag_pred    = np.zeros(N, dtype=np.uint8)
-    case_abstain = np.zeros(N, dtype=bool)
-    for i, (rec, ver) in enumerate(zip(records, verified)):
-        by_name = {c.name: c for c in ver.clues}
-        for k, name in enumerate(clue_names):
-            c = by_name.get(name)
-            if c is None:
-                pred_present[i, k] = int(rec.clues[k].is_present)
-                raw_conf[i, k]     = rec.clues[k].confidence
-                adj_conf[i, k]     = rec.clues[k].confidence
-                continue
-            pred_present[i, k] = int(c.is_present)
-            pred_status[i, k]  = c.status
-            raw_conf[i, k]     = c.raw_confidence
-            adj_conf[i, k]     = c.adjusted_confidence
-        diag_pred[i]    = 1 if ver.diagnosis_label == "malignant" else 0
-        case_abstain[i] = bool(ver.case_abstain)
-    return pred_present, pred_status, raw_conf, adj_conf, diag_pred, case_abstain
-
-
 def _evaluate(
-    variant_name:  str,
-    records:       Sequence[PerceptionRecord],
-    verified:      Sequence[VerifiedRecord],
-    clue_names:    Sequence[str],
-    truth_clue:    np.ndarray,
-    truth_diag:    np.ndarray,
+    result:  EnsembleVariantResult,
+    y_truth: np.ndarray,
+    concept_names: Sequence[str],
     *,
-    n_resamples:   int = 1000,
+    disagree_baseline_mask: Optional[np.ndarray] = None,
+    n_resamples: int = 1000,
 ) -> Dict[str, object]:
-    pred_present, pred_status, raw_conf, adj_conf, diag_pred, case_abstain = \
-        _stack_outputs(records, verified, clue_names)
-    correctness = (pred_present == truth_clue).astype(np.uint8)
+    pack: Dict[str, object] = {"variant": result.name, "extras": result.extras}
+    pack["per_concept_f1"] = per_concept_f1(result.p_final, y_truth, concept_names)
+    pack["macro_f1"]       = pack["per_concept_f1"]["__macro__"]
+    pack["ece"]            = expected_calibration_error(result.p_final, y_truth)
+    pack["brier"]          = brier_score(result.p_final, y_truth)
+    pack["selective_curve"]= selective_f1_curve(result.p_final, y_truth, result.conf_final)
 
-    # Per-clue F1 raw (no filtering) and confirmed-only.
-    f1_raw = per_clue_f1(pred_present, truth_clue, clue_names)
-    confirmed_mask = (pred_status == "confirmed")
-    f1_conf = per_clue_f1(pred_present, truth_clue, clue_names,
-                          confirmed_only_mask=confirmed_mask)
+    # Bootstrap macro F1 over images.
+    N, T = result.p_final.shape
+    def _macro(*, indices):
+        return macro_f1(result.p_final[indices], y_truth[indices], concept_names)
+    pack["bootstrap_macro_f1"] = bootstrap_ci(_macro, n_items=N, n_resamples=n_resamples).to_dict()
 
-    # Flagging precision / recall.
-    flag = flag_precision(pred_status, pred_present, truth_clue)
-
-    # ECE / Brier on adjusted confidence.
-    ece_raw  = expected_calibration_error(raw_conf, correctness)
-    ece_adj  = expected_calibration_error(adj_conf, correctness)
-    brier_raw = brier_score(raw_conf, correctness)
-    brier_adj = brier_score(adj_conf, correctness)
-
-    # Selective curve.
-    curve = selective_clue_f1_curve(pred_present, truth_clue, adj_conf)
-
-    # Case-level Stage-D-aware view.
-    stage_d = stage_d_flag_precision(case_abstain, (diag_pred == truth_diag))
-
-    # Bootstrap CIs on the headline numbers (macro F1, flag precision,
-    # adjusted ECE). Stratify per-image by diagnosis truth so per-class
-    # proportions stay stable.
-    def _macro_f1(*, indices):
-        sub_pred = pred_present[indices]; sub_truth = truth_clue[indices]
-        return per_clue_f1(sub_pred, sub_truth, clue_names)["__macro__"]
-
-    def _flag_prec(*, indices):
-        return flag_precision(pred_status[indices], pred_present[indices],
-                              truth_clue[indices])["precision"]
-
-    def _adj_ece(*, indices):
-        return expected_calibration_error(adj_conf[indices],
-                                          correctness[indices])
-
-    boot_macro = bootstrap_ci(_macro_f1, n_items=len(records), strata=truth_diag,
-                              n_resamples=n_resamples).to_dict()
-    boot_flag  = bootstrap_ci(_flag_prec, n_items=len(records), strata=truth_diag,
-                              n_resamples=n_resamples).to_dict()
-    boot_ece   = bootstrap_ci(_adj_ece,   n_items=len(records), strata=truth_diag,
-                              n_resamples=n_resamples).to_dict()
-
-    return {
-        "variant":            variant_name,
-        "n":                  len(records),
-        "per_clue_f1_raw":          f1_raw,
-        "per_clue_f1_confirmed":    f1_conf,
-        "flag":                     flag,
-        "ece_raw":                  ece_raw,
-        "ece_adjusted":             ece_adj,
-        "brier_raw":                brier_raw,
-        "brier_adjusted":           brier_adj,
-        "selective_clue_f1_curve":  curve,
-        "stage_d":                  stage_d,
-        "bootstrap": {
-            "macro_f1":       boot_macro,
-            "flag_precision": boot_flag,
-            "adj_ece":        boot_ece,
-        },
-    }
-
-
-# ----------------------------------------------------------------------
-def _build_variants(
-    llm: Optional[LLMCallable],
-    retriever: Optional[Retriever],
-    v1_tau: float,
-    aggregator_cfg: Optional[AggregatorConfig],
-    verifier_cfg:   Optional[VerifierConfig],
-) -> Dict[str, VariantFn]:
-    """Curry every variant down to ``record -> verified``."""
-    variants: Dict[str, VariantFn] = {
-        "V0": lambda r: v0_noop(r, cfg=aggregator_cfg),
-        "V1": lambda r: v1_confidence_threshold(r, tau=v1_tau, cfg=aggregator_cfg),
-        "V2": lambda r: v2_rule_stage_a(r, cfg=aggregator_cfg),
-        "V3": lambda r: v3_rule_stage_a_and_d(r, cfg=aggregator_cfg),
-    }
-    if llm is not None:
-        variants["V4"] = lambda r: v4_llm_stage_a(r, llm=llm, cfg=verifier_cfg)
-        variants["V5"] = lambda r: v5_llm_stage_d(r, llm=llm, cfg=verifier_cfg)
-        variants["V6"] = lambda r: v6_llm_full(r, llm_stage_a=llm, llm_stage_d=llm,
-                                               cfg=verifier_cfg)
-        if retriever is not None:
-            variants["V7"] = lambda r: v7_llm_full_plus_retrieval(
-                r, llm_stage_a=llm, llm_stage_d=llm,
-                retriever=retriever, cfg=verifier_cfg,
-            )
-    return variants
+    # Disagree-subset metrics, anchored on the V5/V3 mask so all variants
+    # are scored on the SAME cells (otherwise V0 has no disagree mask).
+    if disagree_baseline_mask is not None:
+        pack["disagree_subset"] = disagree_subset_metrics(
+            result.p_final, y_truth, concept_names, disagree_baseline_mask,
+        )
+    # Abstention informativeness only applies when V5 was actually run.
+    abs_mask = (result.provenance == "abstain") if hasattr(result.provenance, "__eq__") else None
+    if abs_mask is not None and abs_mask.any():
+        pack["abstention"] = abstention_informativeness(result.p_final, y_truth, abs_mask)
+    return pack
 
 
 def _flat_csv(reports: Dict[str, Dict[str, object]]) -> pd.DataFrame:
     rows = []
     for name, r in reports.items():
-        b = r["bootstrap"]
         rows.append({
-            "variant":          name,
-            "n":                r["n"],
-            "macro_f1_raw":     r["per_clue_f1_raw"]["__macro__"],
-            "macro_f1_conf":    r["per_clue_f1_confirmed"]["__macro__"],
-            "macro_f1_point":   b["macro_f1"]["point"],
-            "macro_f1_lower":   b["macro_f1"]["lower"],
-            "macro_f1_upper":   b["macro_f1"]["upper"],
-            "flag_rate":        r["flag"]["flag_rate"],
-            "flag_precision":   b["flag_precision"]["point"],
-            "flag_prec_lower":  b["flag_precision"]["lower"],
-            "flag_prec_upper":  b["flag_precision"]["upper"],
-            "flag_recall":      r["flag"]["recall"],
-            "ece_raw":          r["ece_raw"],
-            "ece_adjusted":     b["adj_ece"]["point"],
-            "ece_adj_lower":    b["adj_ece"]["lower"],
-            "ece_adj_upper":    b["adj_ece"]["upper"],
-            "brier_raw":        r["brier_raw"],
-            "brier_adjusted":   r["brier_adjusted"],
-            "case_flag_rate":   r["stage_d"]["case_flag_rate"],
-            "case_flag_prec":   r["stage_d"]["case_flag_precision"],
-            "selective_diag":   r["stage_d"]["selective_diag_acc"],
+            "variant":              name,
+            "macro_f1":             r["macro_f1"],
+            "macro_f1_lower":       r["bootstrap_macro_f1"]["lower"],
+            "macro_f1_upper":       r["bootstrap_macro_f1"]["upper"],
+            "ece":                  r["ece"],
+            "brier":                r["brier"],
+            "adjudication_rate":    r["extras"].get("adjudication_rate"),
+            "n_llm_calls":          r["extras"].get("n_llm_calls"),
+            "disagree_macro_f1":    r.get("disagree_subset", {}).get("f1", {}).get("__macro__"),
+            "disagree_support":     r.get("disagree_subset", {}).get("support_total"),
+            "abst_err_in_abstain":  r.get("abstention", {}).get("err_rate_in_abstain"),
+            "abst_err_in_kept":     r.get("abstention", {}).get("err_rate_in_kept"),
+            "abst_informativeness": r.get("abstention", {}).get("informativeness_gap"),
         })
     return pd.DataFrame(rows)
 
 
-def _persist_traces(verifier_outputs: Dict[str, List[VerifiedRecord]], out_dir: Path) -> None:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for variant, recs in verifier_outputs.items():
-        variant_dir = out_dir / variant
-        variant_dir.mkdir(parents=True, exist_ok=True)
-        for vr in recs:
-            (variant_dir / f"{vr.image_id}.trace.json").write_text(
-                json.dumps(vr.model_dump(), indent=2, default=str)
-            )
-
-
 # ----------------------------------------------------------------------
 def run(
+    val_csv:    Path,
     test_csv:   Path,
     image_dir:  Path,
     vector_dir: Path,
     checkpoint: Path,
+    specialist_dir: Path,
     out_dir:    Path,
     *,
-    llm:           Optional[LLMCallable] = None,
-    retriever:     Optional[Retriever]   = None,
-    v1_tau:        float = 0.50,
-    aggregator_cfg: Optional[AggregatorConfig] = None,
-    verifier_cfg:   Optional[VerifierConfig]   = None,
-    n_resamples:    int = 1000,
-    force_encode:   bool = False,
-) -> Dict[str, object]:
+    llm: Optional[LLMCallable] = None,
+    target_adjudication_rate: float = 0.20,
+    disagreement_penalty: float = 0.5,
+    llm_model_name: Optional[str] = None,
+    n_resamples: int = 1000,
+    force_encode: bool = False,
+):
     out_dir = Path(out_dir); out_dir.mkdir(parents=True, exist_ok=True)
-    cache_dir   = out_dir / "records"
-    traces_dir  = out_dir / "traces"
+    val_perception_dir   = out_dir / "val/records"
+    val_spec_dir         = out_dir / "val/specialists"
+    test_perception_dir  = out_dir / "test/records"
+    test_spec_dir        = out_dir / "test/specialists"
+    trace_dir            = out_dir / "test/traces"
 
-    records, df = encode_records(test_csv, image_dir, checkpoint, cache_dir,
-                                 force=force_encode)
-    clue_names = [c.name for c in records[0].clues]
-    truth_clue = load_clue_truth(df, vector_dir, clue_names)
-    truth_diag = load_diagnosis_truth(df)
+    # ----- Val: encode + tune weights & tau -------------------------
+    val_records, val_df = encode_perception(val_csv, image_dir, checkpoint,
+                                            val_perception_dir, force=force_encode)
+    val_spec_df         = encode_specialists(val_csv, image_dir, specialist_dir,
+                                              val_spec_dir, force=force_encode)
+    concept_names = val_records[0].concept_names()
+    concept_kinds = (["clue"] * len(val_records[0].clues)
+                     + ["chaos"] * len(val_records[0].chaos))
+    _, p_multi_val, conf_multi_val, p_spec_val, conf_spec_val, _, _ = _pack(
+        val_records, val_spec_df, concept_names, concept_kinds,
+    )
+    y_val = _truth_matrix(val_df, vector_dir, concept_names, concept_kinds)
+    weights = tune_weights_brier(p_multi_val, p_spec_val, y_val)
+    gate    = DisagreementGate.tune_for_target_rate(
+        p_multi_val, p_spec_val, concept_names,
+        target_overall_rate=target_adjudication_rate, per_concept=True,
+    )
 
-    variants = _build_variants(llm, retriever, v1_tau, aggregator_cfg, verifier_cfg)
-    verifier_outputs: Dict[str, List[VerifiedRecord]] = {}
+    # ----- Test: encode -------------------------------------------------
+    test_records, test_df = encode_perception(test_csv, image_dir, checkpoint,
+                                               test_perception_dir, force=force_encode)
+    test_spec_df          = encode_specialists(test_csv, image_dir, specialist_dir,
+                                                test_spec_dir, force=force_encode)
+    image_ids, p_multi, conf_multi, p_spec, conf_spec, diag_label, diag_prob = _pack(
+        test_records, test_spec_df, concept_names, concept_kinds,
+    )
+    y_test = _truth_matrix(test_df, vector_dir, concept_names, concept_kinds)
+
+    # ----- Run variants -------------------------------------------------
+    print("\n=== variants ===", flush=True)
+    results: Dict[str, EnsembleVariantResult] = {}
+    results["V0"] = run_v0(p_multi, conf_multi)
+    results["V1"] = run_v1(p_multi, conf_multi, p_spec, conf_spec)
+    results["V2"] = run_v2(p_multi, conf_multi, p_spec, conf_spec, weights)
+    results["V3"] = run_v3(p_multi, conf_multi, p_spec, conf_spec, weights, gate,
+                            disagreement_penalty=disagreement_penalty)
+    results["V4"] = run_v4(p_multi, conf_multi, p_spec, conf_spec, weights, gate,
+                            concept_names=concept_names,
+                            disagreement_penalty=disagreement_penalty)
+    if llm is not None:
+        results["V5"] = run_v5(
+            image_ids=image_ids,
+            p_multi=p_multi, conf_multi=conf_multi,
+            p_spec=p_spec, conf_spec=conf_spec,
+            diag_label=diag_label, diag_prob=diag_prob,
+            concept_names=concept_names, concept_kinds=concept_kinds,
+            weights=weights, gate=gate, llm=llm,
+            cfg=V5Config(
+                disagreement_penalty=disagreement_penalty,
+                llm_model_name=llm_model_name,
+                trace_dir=str(trace_dir),
+            ),
+        )
+
+    # Use the V3/V5 mask as the disagree-subset baseline so every variant
+    # is scored on the same cells when comparing disagree-case F1.
+    disagree_mask = results.get("V5", results["V3"]).adjudicate_mask
+
     reports: Dict[str, Dict[str, object]] = {}
-    for name, fn in variants.items():
-        print(f"\n=== {name} ===", flush=True)
-        vs = [fn(r) for r in records]
-        verifier_outputs[name] = vs
-        reports[name] = _evaluate(name, records, vs, clue_names,
-                                  truth_clue, truth_diag, n_resamples=n_resamples)
+    for name, res in results.items():
+        reports[name] = _evaluate(
+            res, y_test, concept_names,
+            disagree_baseline_mask=disagree_mask, n_resamples=n_resamples,
+        )
 
-    _persist_traces(verifier_outputs, traces_dir)
+    # ----- Provenance + summary ---------------------------------------
+    summary = {
+        "target_adjudication_rate": target_adjudication_rate,
+        "weights_per_concept":  weights.tolist(),
+        "tau_per_concept":      gate.cfg.tau.tolist(),
+        "concept_names":        list(concept_names),
+        "concept_kinds":        list(concept_kinds),
+        "llm_model_name":       llm_model_name,
+        "adjudication_summary": adjudication_rate(disagree_mask, concept_names),
+        "reports":              reports,
+    }
+    (out_dir / "report.json").write_text(json.dumps(summary, indent=2, default=str))
     flat = _flat_csv(reports)
     (out_dir / "comparison.csv").write_text(flat.to_csv(index=False))
-    (out_dir / "report.json").write_text(json.dumps(reports, indent=2, default=str))
 
     print("\n=== summary ===")
     print(flat.to_string(index=False))
     print(f"\nwrote {out_dir / 'report.json'}")
     print(f"wrote {out_dir / 'comparison.csv'}")
-    return {"variants": list(variants), "reports": reports}
+    return summary
 
 
 # ----------------------------------------------------------------------
 def _cli(argv=None):
-    parser = argparse.ArgumentParser(description="Evaluate V0-V7 verification baselines on the held-out test split")
-    parser.add_argument("--test_csv",   required=True, type=Path)
-    parser.add_argument("--image_dir",  required=True, type=Path)
-    parser.add_argument("--vector_dir", required=True, type=Path,
-                        help="Directory containing the 9-clue .npy ground-truth vectors")
-    parser.add_argument("--checkpoint", required=True, type=Path)
-    parser.add_argument("--out_dir",    required=True, type=Path)
-    parser.add_argument("--no_llm",     action="store_true",
-                        help="Skip V4-V7. The CLI does NOT include a stub LLM by design — "
-                             "wire one in programmatically (see docs/HOWTO.md §6).")
-    parser.add_argument("--use_retrieval", action="store_true",
-                        help="Load the C&C retrieval index for V7 (requires faiss + a built index)")
-    parser.add_argument("--v1_tau",     type=float, default=0.50)
-    parser.add_argument("--n_resamples", type=int, default=1000)
-    parser.add_argument("--force_encode", action="store_true")
+    parser = argparse.ArgumentParser(description="Evaluate V0-V5 on the held-out test split")
+    parser.add_argument("--val_csv",        required=True, type=Path)
+    parser.add_argument("--test_csv",       required=True, type=Path)
+    parser.add_argument("--image_dir",      required=True, type=Path)
+    parser.add_argument("--vector_dir",     required=True, type=Path)
+    parser.add_argument("--checkpoint",     required=True, type=Path,
+                        help="Phase 3 multi-task checkpoint")
+    parser.add_argument("--specialist_dir", required=True, type=Path,
+                        help="Directory of trained specialist .ckpt files")
+    parser.add_argument("--out_dir",        required=True, type=Path)
+    parser.add_argument("--target_adjudication_rate", type=float, default=0.20)
+    parser.add_argument("--disagreement_penalty",     type=float, default=0.5)
+    parser.add_argument("--n_resamples",    type=int, default=1000)
+    parser.add_argument("--force_encode",   action="store_true")
+    parser.add_argument("--no_llm",         action="store_true",
+                        help="Skip V5; the CLI does not bundle an LLM stub by design.")
     args = parser.parse_args(argv)
-
-    retriever = load_index() if args.use_retrieval else None
     run(
-        test_csv=args.test_csv, image_dir=args.image_dir, vector_dir=args.vector_dir,
-        checkpoint=args.checkpoint, out_dir=args.out_dir,
-        llm=None,                              # use the programmatic API for V4-V7
-        retriever=retriever,
-        v1_tau=args.v1_tau,
-        n_resamples=args.n_resamples,
-        force_encode=args.force_encode,
+        val_csv=args.val_csv, test_csv=args.test_csv,
+        image_dir=args.image_dir, vector_dir=args.vector_dir,
+        checkpoint=args.checkpoint, specialist_dir=args.specialist_dir,
+        out_dir=args.out_dir,
+        llm=None,
+        target_adjudication_rate=args.target_adjudication_rate,
+        disagreement_penalty=args.disagreement_penalty,
+        n_resamples=args.n_resamples, force_encode=args.force_encode,
     )
 
 

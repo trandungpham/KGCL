@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Agentic verification trace viewer</title>
+<title>Agentic adjudication trace viewer</title>
 <style>
   :root { color-scheme: light dark; }
   body  { font-family: -apple-system, ui-sans-serif, Segoe UI, sans-serif;
@@ -15,28 +15,28 @@
   .meta { font-size: 0.9rem; color: #666; margin-bottom: 0.8rem; }
   .card { padding: 0.7rem 0.9rem; border-radius: 6px;
           margin-bottom: 0.6rem; border-left: 4px solid #888; }
-  .clue.confirmed   { border-left-color: #57c281; background: rgba(87,194,129,0.08); }
-  .clue.flagged     { border-left-color: #e2a657; background: rgba(226,166,87,0.08); }
-  .clue.downgraded  { border-left-color: #b557e2; background: rgba(181,87,226,0.08); }
-  .case.coherent    { border-left-color: #57c281; background: rgba(87,194,129,0.08); }
-  .case.incoherent  { border-left-color: #e25757; background: rgba(226,87,87,0.08); }
-  .case.abstain     { border-left-color: #e2a657; background: rgba(226,166,87,0.08); }
-  .row     { display: grid; grid-template-columns: 14rem 6rem 1fr; gap: 0.6rem; align-items: baseline; }
-  .name    { font-weight: 600; }
-  .status  { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.85rem; }
-  .small   { font-size: 0.82rem; color: #555; }
+  .choice.multi   { border-left-color: #4a90e2; background: rgba(74,144,226,0.08); }
+  .choice.spec    { border-left-color: #57c281; background: rgba(87,194,129,0.08); }
+  .choice.abstain { border-left-color: #e2a657; background: rgba(226,166,87,0.08); }
+  .choice.fallback{ border-left-color: #b557e2; background: rgba(181,87,226,0.08); }
+  .opinion        { display: grid;
+                    grid-template-columns: 14rem 6rem 1fr 6rem 1fr 4rem;
+                    gap: 0.4rem; align-items: baseline; font-size: 0.85rem;
+                    padding: 0.3rem 0.4rem; border-radius: 4px; }
+  .opinion.under  { background: rgba(255,200,0,0.18); }
+  .name           { font-weight: 600; }
+  .small          { font-size: 0.82rem; color: #555; }
   pre  { margin: 0.3rem 0 0 0; font-size: 0.82rem; white-space: pre-wrap; word-break: break-word; }
   details summary { cursor: pointer; color: #4a90e2; font-size: 0.85rem; }
   h2 { font-size: 1.05rem; margin: 1.1rem 0 0.4rem 0; }
 </style>
 </head>
 <body>
-  <h1>Agentic verification trace viewer</h1>
+  <h1>Agentic adjudication trace viewer</h1>
   <p class="help">
-    Drop a <code>*.trace.json</code> written by <code>Verifier</code>
-    (or the per-image file under
-    <code>eval/&lt;run&gt;/traces/&lt;V*&gt;/&lt;image_id&gt;.trace.json</code>)
-    onto the zone below. Everything runs locally in the browser.
+    Drop any <code>*.trace.json</code> written by the Adjudicator
+    (under <code>eval/&lt;run&gt;/test/traces/</code>) onto the zone
+    below. Everything runs locally in the browser.
   </p>
 
   <div id="drop" class="drop">Drop a trace JSON file here</div>
@@ -47,9 +47,11 @@
   </details>
 
   <div id="meta" class="meta"></div>
-  <div id="case"></div>
-  <h2>Per-clue verdicts</h2>
-  <div id="clues"></div>
+  <div id="decision"></div>
+
+  <h2>Concept opinions</h2>
+  <div id="opinions"></div>
+
   <h2>Stage events</h2>
   <div id="events"></div>
 
@@ -81,48 +83,44 @@ function render(text){
   try { data = JSON.parse(text); }
   catch(e){ alert("Invalid JSON: " + e.message); return; }
 
-  // Two trace shapes are supported:
-  //   (1) full Verifier trace with .events[]    (Stage A/D raw + parsed)
-  //   (2) eval/run.py per-variant trace which is a serialised VerifiedRecord
-  const verified = data.events
-      ? data.events.find(e => e.kind === "verified_record")?.payload
-      : data;
-  const events   = data.events || [];
+  const events = data.events || [];
+  const inputEv    = events.find(e => e.kind === "input")?.payload || {};
+  const decisionEv = events.find(e => e.kind === "decision")?.payload || {};
+  const fallbackEv = events.find(e => e.kind === "fallback")?.payload;
 
   document.getElementById("meta").innerHTML =
-      `<b>image_id</b> ${escape(verified?.image_id)} &middot; `
-    + `<b>diagnosis</b> ${escape(verified?.diagnosis_label)} `
-    + `(p_mal=${(verified?.diag_prob_malignant ?? 0).toFixed(3)}) &middot; `
-    + `<b>case_abstain</b> ${verified?.case_abstain ? "YES" : "no"} &middot; `
-    + `<b>coherent</b> ${verified?.coherent ? "yes" : "NO"}`;
+      `<b>image_id</b> ${escape(data.image_id)} &middot; `
+    + `<b>concept</b> ${escape(data.concept_name)} &middot; `
+    + `<b>diagnosis</b> ${escape(inputEv.diagnosis_label)} `
+    + `(p_mal=${(inputEv.diagnosis_probability ?? 0).toFixed(3)})`;
 
-  const caseEl = document.getElementById("case");
-  const klass = verified?.case_abstain ? "abstain"
-              : (verified?.coherent ? "coherent" : "incoherent");
-  caseEl.innerHTML =
-      `<div class="card case ${klass}">`
-    + `<div><b>Stage D:</b> ${verified?.coherent ? "coherent" : "INCOHERENT"} `
-    + (verified?.primary_anomaly ? `(${escape(verified.primary_anomaly)})` : "")
+  const choice = decisionEv.choice || "fallback";
+  const cls = decisionEv.fallback ? "fallback" : choice;
+  document.getElementById("decision").innerHTML =
+      `<div class="card choice ${cls}">`
+    + `<div><b>Decision:</b> ${escape(choice)} `
+    + (decisionEv.fallback ? `<i>(fallback)</i>` : "")
     + `</div>`
-    + `<div class="small">${escape(verified?.coherence_rationale ?? "")}</div>`
-    + (verified?.abstain_reasons?.length
-        ? `<div class="small"><b>Abstain reasons:</b> ${escape(verified.abstain_reasons.join("; "))}</div>`
-        : "")
+    + `<div class="small"><b>applied_prob:</b> `
+    + `${(decisionEv.applied_prob ?? 0).toFixed(3)} &middot; `
+    + `<b>applied_conf:</b> ${(decisionEv.applied_conf ?? 0).toFixed(3)}</div>`
+    + `<pre>${escape(decisionEv.rationale ?? "")}</pre>`
     + `</div>`;
 
-  const cluesEl = document.getElementById("clues");
-  cluesEl.innerHTML = "";
-  for (const c of (verified?.clues || [])) {
-    const adj = (c.adjusted_confidence ?? 0).toFixed(2);
-    const raw = (c.raw_confidence ?? 0).toFixed(2);
-    cluesEl.innerHTML +=
-        `<div class="card clue ${escape(c.status)}">`
-      + `<div class="row">`
-        + `<div class="name">${escape(c.name)} ${c.is_present ? "✓" : "(absent)"}</div>`
-        + `<div class="status">${escape(c.status)}</div>`
-        + `<div class="small">raw_conf=${raw} → adj=${adj}</div>`
-      + `</div>`
-      + `<pre>${escape(c.rationale ?? "")}</pre>`
+  const opsEl = document.getElementById("opinions");
+  opsEl.innerHTML =
+      `<div class="opinion small"><div></div><div>p_multi</div><div>conf_multi</div>`
+    + `<div>p_spec</div><div>conf_spec</div><div>d</div></div>`;
+  for (const c of (inputEv.all_concepts || [])) {
+    const cls = c.is_under_adjudication ? "opinion under" : "opinion";
+    opsEl.innerHTML +=
+        `<div class="${cls}">`
+      + `<div class="name">${escape(c.name)} <span class="small">(${escape(c.kind)})</span></div>`
+      + `<div>${(c.p_multi ?? 0).toFixed(3)}</div>`
+      + `<div>${(c.conf_multi ?? 0).toFixed(3)}</div>`
+      + `<div>${(c.p_spec ?? 0).toFixed(3)}</div>`
+      + `<div>${(c.conf_spec ?? 0).toFixed(3)}</div>`
+      + `<div>${(c.disagreement ?? 0).toFixed(3)}</div>`
       + `</div>`;
   }
 

@@ -188,7 +188,6 @@ class MultiTaskNet(nn.Module):
             route_weights = None
 
         out = {
-            "pooled": pooled,
             "clue_logits": clue_logits,
             "clue_area_logits": clue_area_logits,
             "chaos_logits": chaos_logits,

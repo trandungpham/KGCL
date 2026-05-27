@@ -1,16 +1,15 @@
 """
-Structured trace serialisation.
+Structured trace for one adjudication call.
 
-One JSON file per image is written when the verifier is configured with
-``trace_dir``. Each trace contains:
+One JSON file per (image, concept) pair when ``trace_dir`` is set on
+:class:`AdjudicatorConfig`. Captures:
 
-* the input perception record (verbatim),
-* the raw Stage A and Stage D LLM strings,
-* the parsed / validated outputs,
-* the deterministic aggregator's verified record.
+* the typed input bundle,
+* the raw + parsed LLM output,
+* any error + fallback,
+* the final decision.
 
-The HTML trace viewer (`Agentic/docs/trace_viewer.html`) consumes this
-file directly.
+The same trace JSON is consumed by ``Agentic/docs/trace_viewer.html``.
 """
 
 from __future__ import annotations
@@ -19,28 +18,30 @@ import json
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 
 @dataclass
-class VerificationTrace:
-    image_id: str
-    started_at: float = field(default_factory=lambda: time.time())
-    events: List[Dict[str, Any]] = field(default_factory=list)
+class AdjudicationTrace:
+    image_id:     str
+    concept_name: str
+    started_at:   float = field(default_factory=lambda: time.time())
+    events:       List[Dict[str, Any]] = field(default_factory=list)
 
     def add(self, kind: str, payload: Dict[str, Any]) -> None:
         self.events.append({
-            "kind": kind,
+            "kind":      kind,
             "timestamp": time.time(),
-            "payload": payload,
+            "payload":   payload,
         })
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "image_id":   self.image_id,
-            "started_at": self.started_at,
-            "ended_at":   self.events[-1]["timestamp"] if self.events else self.started_at,
-            "events":     self.events,
+            "image_id":     self.image_id,
+            "concept_name": self.concept_name,
+            "started_at":   self.started_at,
+            "ended_at":     self.events[-1]["timestamp"] if self.events else self.started_at,
+            "events":       self.events,
         }
 
     def write_json(self, path: Path) -> Path:

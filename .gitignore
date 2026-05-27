@@ -11,7 +11,9 @@ chaos_and_clues/
 wandb/
 */__pycache__/
 *.pyc
-agentic_layer
+CGCL/checkpoints
+
+
 
 # Alternatively, use quotes for paths with spaces:
 # "ISIC Images/"
