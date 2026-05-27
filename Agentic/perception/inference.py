@@ -139,20 +139,33 @@ class PerceptionModel:
 
     # ------------------------------------------------------------------
     def _load(self, image_path):
+        """Mirror the val/test pipeline used during training (see
+        ``CGCL/datasets/transforms.SpatialClueDataTransforms`` with
+        ``is_train=False``): BGR2RGB -> PIL -> pad-if-smaller-than-crop
+        -> center-crop to ``img_size`` -> ToTensor -> ImageNet-normalize.
+
+        Any mismatch here against the training pipeline manifests as a
+        large accuracy drop at load time."""
         import cv2
+        from CGCL.datasets.transforms import SpatialClueDataTransforms
+
+        if not hasattr(self, "_eval_transform") or self._eval_transform is None:
+            self._eval_transform = SpatialClueDataTransforms(
+                is_train=False, crop_size=self.img_size,
+            )
+
         path = Path(image_path)
         img = cv2.imread(str(path))
         if img is None:
             raise ValueError(f"failed to read image: {path}")
         img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         h, w = img.shape[:2]
-        s = min(h, w)
-        y0, x0 = (h - s) // 2, (w - s) // 2
-        img = img[y0:y0+s, x0:x0+s]
-        img = cv2.resize(img, (self.img_size, self.img_size), interpolation=cv2.INTER_AREA)
-        arr = img.astype(np.float32) / 255.0
-        arr = (arr - 0.5) / 0.5
-        return torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0), path.stem
+        # Dummy seg + clue masks so the joint transform can run. We
+        # discard them; only the image tensor is used downstream.
+        dummy_seg   = np.zeros((h, w), dtype=np.float32)
+        dummy_clues = np.zeros((1, h, w), dtype=np.float32)
+        image_tensor, _, _ = self._eval_transform(img, dummy_seg, dummy_clues)
+        return image_tensor.unsqueeze(0), path.stem
 
 
 # ----------------------------------------------------------------------
