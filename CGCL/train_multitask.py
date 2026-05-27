@@ -7,8 +7,7 @@ This script runs the experiments defined in `models/cgcl/multitask_module.py`.
 Supported phases:
 - `pretrain`:   train the encoder with clue presence, clue-area alignment, and chaos
 - `finetune`:   fine-tune with diagnosis + clue + chaos + alignment
-- `calibrate`:  train only the PerConceptAuxiliaryHub for confidence calibration
-- `all`:        run all three phases in sequence
+- `all`:        run both phases in sequence
 
 Usage:
     # Quick phase-1 smoke test
@@ -22,7 +21,7 @@ Usage:
         --lambda_diag 2.0 --lambda_align 0.5 \
         --phase1_ckpt checkpoints/pretrain/convnext_base/best.ckpt
 
-    # Run all three phases sequentially
+    # Run both phases sequentially
     python train_multitask.py --phase all --backbone_name convnext_base
 ================================================================================
 """
@@ -59,7 +58,7 @@ from datasets.dataset import (
     pretrain_collate_fn,
 )
 from datasets.transforms import SpatialClueDataTransforms
-from models.cgcl.multitask_module import AuxiliaryCalibrationModule, FinetuneModule, PretrainModule
+from models.cgcl.multitask_module import FinetuneModule, PretrainModule
 
 torch.backends.cudnn.deterministic = True
 torch.backends.cudnn.benchmark = True
@@ -221,7 +220,7 @@ def build_parser():
     p2_mask_dir  = os.path.join(BASE_DIR, "../Annotated_data/GroundTruthMasks")
     p2_vec_dir   = os.path.join(BASE_DIR, "../Annotated_data/Vectors")
 
-    parser.add_argument("--phase", type=str, default="all", choices=["pretrain", "finetune", "all", "calibrate"])
+    parser.add_argument("--phase", type=str, default="all", choices=["pretrain", "finetune", "all"])
 
     # Phase 1 paths
     parser.add_argument("--phase1_train_csv",  type=str, default=p1_train_csv)
@@ -246,12 +245,6 @@ def build_parser():
         help="Disable timm pretrained weights",
     )
     parser.add_argument("--phase1_ckpt", type=str, default=None)
-    parser.add_argument(
-        "--phase2_ckpt",
-        type=str,
-        default=None,
-        help="Path to a trained FinetuneModule checkpoint for Phase 3 confidence calibration.",
-    )
 
     parser.add_argument("--max_epochs", type=int, default=100)
     parser.add_argument("--batch_size", type=int, default=16)
@@ -265,14 +258,6 @@ def build_parser():
     parser.add_argument("--lambda_chaos", type=float, default=1.0)
     parser.add_argument("--lambda_diag", type=float, default=1.0)
     parser.add_argument("--lambda_align", type=float, default=1.0)
-    parser.add_argument("--lambda_confidence", type=float, default=0.1)
-    parser.add_argument(
-        "--use_agentic_aux",
-        action="store_true",
-        help="Enable label-aware agentic routing for clue/chaos auxiliary heads.",
-    )
-    parser.add_argument("--num_aux_agents", type=int, default=4)
-    parser.add_argument("--aux_agent_hidden_dim", type=int, default=256)
     parser.add_argument(
         "--backbone_lr_scale",
         type=float,
@@ -454,13 +439,9 @@ def build_model(args, phase=None):
         "lambda_clue": args.lambda_clue,
         "lambda_chaos": args.lambda_chaos,
         "lambda_align": args.lambda_align,
-        "lambda_confidence": args.lambda_confidence,
         "clue_pos_weight": stats["clue_pos_weight"],
         "area_pos_weight": stats["area_pos_weight"],
         "out_indices": out_indices,
-        "use_agentic_aux": args.use_agentic_aux,
-        "num_aux_agents": args.num_aux_agents,
-        "aux_agent_hidden_dim": args.aux_agent_hidden_dim,
         "img_size": args.crop_size,
     }
 
@@ -557,10 +538,6 @@ def run_phase(args, phase, phase1_ckpt=None):
     print(f"Crop Size:       {run_args.crop_size}")
     print(f"Pretrained:      {run_args.pretrained}")
     print(f"Quick Test:      {run_args.quick_test}")
-    print(f"Agentic Aux:     {run_args.use_agentic_aux}")
-    if run_args.use_agentic_aux:
-        print(f"Aux Agents:      {run_args.num_aux_agents}")
-        print(f"Aux Hidden Dim:  {run_args.aux_agent_hidden_dim}")
 
     if phase == "finetune":
         print(f"Phase-1 Ckpt:    {run_args.phase1_ckpt}")
@@ -689,113 +666,6 @@ def run_phase(args, phase, phase1_ckpt=None):
     return best_pth_path
 
 
-def run_calibration(args, phase2_ckpt: str = None):
-    """
-    Phase 3: freeze the trained model and train only the PerConceptAuxiliaryHub.
-
-    `phase2_ckpt` can be supplied directly (when chained from --phase all) or
-    read from args.phase2_ckpt (when --phase calibrate is called standalone).
-
-    Example (standalone)
-    --------------------
-    python train_multitask.py --phase calibrate \\
-        --backbone_name convnext_base \\
-        --phase2_ckpt checkpoints/finetune/convnext_base/best.ckpt \\
-        --max_epochs 30 --learning_rate 1e-3
-    """
-    phase2_ckpt = phase2_ckpt or args.phase2_ckpt
-    if phase2_ckpt is None:
-        default = os.path.join(BASE_DIR, "checkpoints", "finetune", args.backbone_name, "best.ckpt")
-        if os.path.exists(default):
-            phase2_ckpt = default
-            print(f"[Calibrate] Auto-detected Phase 2 checkpoint: {default}")
-        else:
-            raise ValueError(
-                f"--phase2_ckpt is required for --phase calibrate "
-                f"(no checkpoint found at {default})"
-            )
-
-    seed_everything(args.seed)
-    out_indices = _get_out_indices(args.backbone_name)
-
-    model = AuxiliaryCalibrationModule(
-        backbone_name=args.backbone_name,
-        pretrained=False,          # weights come from the Phase 2 checkpoint
-        phase2_ckpt=phase2_ckpt,
-        lr=args.learning_rate,
-        weight_decay=args.weight_decay,
-        out_indices=out_indices,
-        num_aux_agents=args.num_aux_agents,
-        aux_agent_hidden_dim=args.aux_agent_hidden_dim,
-        img_size=args.crop_size,
-    )
-
-    # Calibration uses the same Annotated_data split as Phase 2.
-    datamodule = build_datamodule(args, phase="finetune")
-
-    ckpt_dir = os.path.join(BASE_DIR, "checkpoints", "calibrate", args.backbone_name)
-    os.makedirs(ckpt_dir, exist_ok=True)
-
-    run_suffix = "calibrate"
-    logger = build_logger(args, phase="calibrate", ckpt_dir=ckpt_dir, run_suffix=run_suffix)
-    logger.log_hyperparams(vars(args))
-
-    run_id = str(getattr(logger, "version", "local"))
-    ckpt_dir = os.path.join(ckpt_dir, run_id)
-    os.makedirs(ckpt_dir, exist_ok=True)
-
-    callbacks = [
-        LearningRateMonitor(logging_interval="epoch"),
-        ModelCheckpoint(
-            monitor="calib_val_loss",
-            dirpath=ckpt_dir,
-            save_top_k=1,
-            mode="min",
-            filename="calib-{epoch:02d}-{calib_val_loss:.4f}",
-        ),
-        EarlyStopping(
-            monitor="calib_val_loss",
-            min_delta=1e-4,
-            patience=10,
-            mode="min",
-        ),
-    ]
-
-    trainer = Trainer(
-        max_epochs=args.max_epochs,
-        accelerator=args.accelerator,
-        devices=args.gpus,
-        precision=args.precision,
-        deterministic=True,
-        callbacks=callbacks,
-        logger=logger,
-        enable_progress_bar=True,
-    )
-
-    print("\nStarting confidence calibration (Phase 3)...")
-    trainer.fit(model, datamodule=datamodule)
-
-    best_path = trainer.checkpoint_callback.best_model_path
-    if best_path:
-        raw_ckpt = torch.load(best_path, map_location="cpu", weights_only=False)
-        best_pth_path = os.path.join(ckpt_dir, "best.ckpt")
-        torch.save(raw_ckpt["state_dict"], best_pth_path)
-
-        calib_loss = trainer.callback_metrics.get("calib_val_loss", float("inf"))
-        calib_loss = float(calib_loss.item() if hasattr(calib_loss, "item") else calib_loss)
-        _maybe_update_best(
-            phase="calibrate", backbone=args.backbone_name,
-            metric_value=calib_loss, higher_is_better=False,
-            metric_name="calib_val_loss", run_id=run_id, ckpt_path=best_pth_path,
-        )
-    else:
-        # No checkpoint saved — still clean up the empty run dir.
-        if os.path.isdir(ckpt_dir):
-            shutil.rmtree(ckpt_dir, ignore_errors=True)
-
-    print("Calibration completed.")
-
-
 def main():
     parser = build_parser()
     args = parser.parse_args()
@@ -823,17 +693,7 @@ def main():
         # ── Phase 2: finetune ────────────────────────────────────────────────
         finetune_args = deepcopy(args)
         finetune_args.phase1_ckpt = pretrain_best
-        finetune_best = run_phase(finetune_args, phase="finetune", phase1_ckpt=pretrain_best)
-
-        # ── Phase 3: calibrate auxiliary confidence estimator ────────────────
-        if finetune_best is not None:
-            run_calibration(finetune_args, phase2_ckpt=finetune_best)
-        else:
-            print("WARNING: finetune phase saved no best checkpoint — skipping calibration.")
-        return
-
-    if args.phase == "calibrate":
-        run_calibration(args)
+        run_phase(finetune_args, phase="finetune", phase1_ckpt=pretrain_best)
         return
 
     run_phase(args, phase=args.phase, phase1_ckpt=args.phase1_ckpt)
