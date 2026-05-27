@@ -1,5 +1,5 @@
 """
-Standalone evaluation of one Phase 3 multi-task checkpoint on the test
+Standalone evaluation of one Phase 2 multi-task checkpoint on the test
 split.
 
 Equivalent to the V0 row of ``Agentic.eval.run`` but self-contained —
@@ -26,7 +26,7 @@ python -m Agentic.eval.evaluate_checkpoint \
     --test_csv   Annotated_data/test.csv \
     --image_dir  Annotated_data/Images \
     --vector_dir Annotated_data/Vectors \
-    --checkpoint CGCL/checkpoints/calibrate/convnext_base/best.ckpt \
+    --checkpoint CGCL/checkpoints/finetune/convnext_base/best.ckpt \
     --out_dir    Agentic/eval/results/checkpoint_only
 ```
 """
@@ -276,8 +276,8 @@ def _cli(argv=None):
     parser.add_argument("--image_dir",  required=True, type=Path)
     parser.add_argument("--vector_dir", required=True, type=Path)
     parser.add_argument("--checkpoint", required=True, type=Path,
-                        help="Phase 3 multi-task checkpoint "
-                             "(e.g. CGCL/checkpoints/calibrate/convnext_base/best.ckpt)")
+                        help="Phase 2 multi-task checkpoint "
+                             "(e.g. CGCL/checkpoints/finetune/convnext_base/best.ckpt)")
     parser.add_argument("--out_dir",    required=True, type=Path)
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--device",     type=str, default=None,

@@ -344,7 +344,7 @@ def _cli(argv=None):
     parser.add_argument("--image_dir",      required=True, type=Path)
     parser.add_argument("--vector_dir",     required=True, type=Path)
     parser.add_argument("--checkpoint",     required=True, type=Path,
-                        help="Phase 3 multi-task checkpoint")
+                        help="Phase 2 multi-task checkpoint")
     parser.add_argument("--specialist_dir", required=True, type=Path,
                         help="Directory of trained specialist .ckpt files")
     parser.add_argument("--out_dir",        required=True, type=Path)

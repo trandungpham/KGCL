@@ -2,7 +2,7 @@
 Perception inference adapter.
 
 The verification agent reads :class:`PerceptionRecord` objects — never the
-image, never the raw tensors. ``PerceptionModel`` loads the Phase 3
+image, never the raw tensors. ``PerceptionModel`` loads the Phase 2
 checkpoint, runs one image (or a batch), and converts tensor outputs to
 records.
 
@@ -43,9 +43,6 @@ class PerceptionModel:
         device:           Optional[str] = None,
         backbone_name:    Optional[str] = None,
         img_size:         Optional[int] = None,
-        use_agentic_aux:  Optional[bool] = None,
-        num_aux_agents:   Optional[int] = None,
-        aux_agent_hidden_dim: Optional[int] = None,
         clue_thresholds:  Optional[Sequence[float]] = None,
     ):
         cg = _import_cgcl()
@@ -56,11 +53,8 @@ class PerceptionModel:
         for w in cfg.warnings:
             print(f"[PerceptionModel] {w}")
 
-        backbone_name        = backbone_name        or cfg.backbone_name
-        img_size             = img_size             or cfg.img_size
-        use_agentic_aux      = use_agentic_aux      if use_agentic_aux      is not None else cfg.use_agentic_aux
-        num_aux_agents       = num_aux_agents       or cfg.num_aux_agents
-        aux_agent_hidden_dim = aux_agent_hidden_dim or cfg.aux_agent_hidden_dim
+        backbone_name = backbone_name or cfg.backbone_name
+        img_size      = img_size      or cfg.img_size
 
         self.checkpoint_config = cfg
         self.img_size = img_size
@@ -70,21 +64,21 @@ class PerceptionModel:
             backbone_name=backbone_name, pretrained=False,
             num_clues=cfg.num_clues, num_chaos=cfg.num_chaos, num_diag=cfg.num_diag,
             out_indices=cfg.out_indices,
-            use_agentic_aux=use_agentic_aux,
-            num_aux_agents=num_aux_agents,
-            aux_agent_hidden_dim=aux_agent_hidden_dim,
             img_size=img_size,
         )
 
         raw = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
         sd = raw.get("state_dict", raw) if isinstance(raw, dict) else raw
+        # Drop any auxiliary_layer.* keys saved by older Phase-3 checkpoints —
+        # the auxiliary layer no longer exists.
         filtered = {(k[len("model."):] if k.startswith("model.") else k): v
-                    for k, v in sd.items()}
+                    for k, v in sd.items()
+                    if not k.startswith("model.auxiliary_layer.")
+                    and not k.startswith("auxiliary_layer.")}
         missing, unexpected = self.model.load_state_dict(filtered, strict=False)
-        critical_missing = [k for k in missing if not k.startswith("auxiliary_layer.")]
-        if critical_missing:
-            print(f"[PerceptionModel] missing keys (non-aux): {critical_missing[:6]}"
-                  + (" ..." if len(critical_missing) > 6 else ""))
+        if missing:
+            print(f"[PerceptionModel] missing keys: {missing[:6]}"
+                  + (" ..." if len(missing) > 6 else ""))
         if unexpected:
             print(f"[PerceptionModel] unexpected keys: {unexpected[:6]}"
                   + (" ..." if len(unexpected) > 6 else ""))

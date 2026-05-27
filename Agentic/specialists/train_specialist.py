@@ -3,7 +3,7 @@ Train one binary specialist.
 
 Architecture (README §6.4 + user override):
 
-  1. Backbone is auto-detected from a Phase 3 *or* Phase 1 multi-task
+  1. Backbone is auto-detected from a Phase 1 *or* Phase 2 multi-task
      checkpoint via ``checkpoint_inspect``. The user's recommendation is
      to start from Phase 1 (encoder pretrained on the chaos_and_clues
      corpus); pass that checkpoint via ``--init_ckpt``.

@@ -57,7 +57,7 @@ Reviewer notes worth surfacing in the paper:
 The 465-image dataset is pre-split into `train / val / test` CSVs
 inside `Annotated_data/`. The same files are consumed by the
 perception layer and by the verification agent. Test images are
-**never** seen during Phase 1 / Phase 2 / Phase 3 training of the
+**never** seen during Phase 1 / Phase 2 training of the
 perception backbone. This is checked at runtime by
 `Agentic.data.split_check` (see §6.4 of the README).
 

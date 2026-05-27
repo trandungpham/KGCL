@@ -40,15 +40,13 @@ python train_multitask.py --phase pretrain   --backbone_name convnext_base \
 python train_multitask.py --phase finetune   --backbone_name convnext_base \
     --lambda_diag 2.0 --task_mode multitask \
     --phase1_ckpt checkpoints/pretrain/convnext_base/best.ckpt
-python train_multitask.py --phase calibrate  --backbone_name convnext_base \
-    --phase2_ckpt checkpoints/finetune/convnext_base/best.ckpt
 cd ..
 ```
 
 The framework consumes:
 * the Phase 1 checkpoint (`CGCL/checkpoints/pretrain/<backbone>/best.ckpt`)
   to **initialise the specialists**;
-* the Phase 3 checkpoint (`CGCL/checkpoints/calibrate/<backbone>/best.ckpt`)
+* the Phase 2 checkpoint (`CGCL/checkpoints/finetune/<backbone>/best.ckpt`)
   for the **multi-task opinions** at inference.
 
 ---
@@ -71,12 +69,12 @@ Exit 1 on any overlap (filename + optional `--content_check` sha256).
 
 ```bash
 python -m Agentic.perception.checkpoint_inspect \
-    CGCL/checkpoints/calibrate/convnext_base/best.ckpt
+    CGCL/checkpoints/finetune/convnext_base/best.ckpt
 python -m Agentic.perception.checkpoint_inspect \
     CGCL/checkpoints/pretrain/convnext_base/best.ckpt
 ```
 
-Prints backbone / out_indices / num_aux_agents / aux_agent_hidden_dim.
+Prints backbone / out_indices / num_clues / num_chaos / img_size.
 `--debug` dumps head/encoder keys when a load fails.
 
 ---
@@ -176,7 +174,7 @@ python -m Agentic.eval.run \
     --test_csv        Annotated_data/test.csv \
     --image_dir       Annotated_data/Images \
     --vector_dir      Annotated_data/Vectors \
-    --checkpoint      CGCL/checkpoints/calibrate/convnext_base/best.ckpt \
+    --checkpoint      CGCL/checkpoints/finetune/convnext_base/best.ckpt \
     --specialist_dir  Agentic/specialists/checkpoints \
     --out_dir         Agentic/eval/results/rules_only \
     --target_adjudication_rate 0.20 \
@@ -222,7 +220,7 @@ run(
     test_csv=       Path("Annotated_data/test.csv"),
     image_dir=      Path("Annotated_data/Images"),
     vector_dir=     Path("Annotated_data/Vectors"),
-    checkpoint=     Path("CGCL/checkpoints/calibrate/convnext_base/best.ckpt"),
+    checkpoint=     Path("CGCL/checkpoints/finetune/convnext_base/best.ckpt"),
     specialist_dir= Path("Agentic/specialists/checkpoints"),
     out_dir=        Path("Agentic/eval/results/claude_full"),
     llm=            claude_llm("claude-sonnet-4-6"),

@@ -15,10 +15,10 @@
 
 A three-component system for auditable C&C feature prediction:
 
-1. A **multi-task perception model** (existing Phase 3 backbone) that emits
-   nine clue scores, two chaos scores, calibrated per-concept confidences,
-   and a binary diagnosis from a single shared network. Trained on the
-   target dataset.
+1. A **multi-task perception model** (existing Phase 2 backbone) that emits
+   nine clue scores, two chaos scores, per-concept confidences (sigmoid
+   margin), and a binary diagnosis from a single shared network. Trained
+   on the target dataset.
 
 2. **Eleven single-concept binary specialists** (one per clue, one per
    chaos dimension), each trained on a separate annotated C&C corpus. Each
@@ -75,7 +75,7 @@ diagnosis.
         ▼                                   ▼
 ┌───────────────────┐         ┌────────────────────────┐
 │ Multi-task model  │         │  11 binary specialists │
-│ (Phase 3 ckpt,    │         │  (trained on separate  │
+│ (Phase 2 ckpt,    │         │  (trained on separate  │
 │ trained on 465)   │         │   C&C corpus)          │
 │                   │         │                        │
 │ → p_multi[11]     │         │ → p_spec[11]           │
@@ -113,17 +113,18 @@ diagnosis.
 
 ### 3.1 Multi-task model (existing)
 
-The Phase 3 `AuxiliaryCalibrationModule` checkpoint. Returns per image:
+The Phase 2 `FinetuneModule` checkpoint. Returns per image:
 `p_multi[11]` (clue and chaos probabilities), `conf_multi[11]`
-(calibrated per-concept confidence), `diagnosis_logits`, and `pooled`
-embedding. Unchanged from prior framework.
+(per-concept confidence as the sigmoid margin `max(p, 1-p)`),
+`diagnosis_logits`, and `pooled` embedding. Unchanged from prior
+framework.
 
 ### 3.2 Binary specialists
 
 Eleven binary classifiers, one per concept. Each is built as:
 
 - **Backbone**: same architecture as the multi-task model, initialised
-  from ImageNet pretrained weights (or frozen Phase 3 encoder — see
+  from ImageNet pretrained weights (or frozen Phase 2 encoder — see
   §6.4 for the design decision).
 - **Head**: a single binary classification head specific to that concept.
 - **Training data**: the separate annotated C&C corpus, using only the
@@ -440,10 +441,10 @@ the whole framework's premise is undermined. Stop and analyse.
 ```
 .
 ├── perception/
-│   ├── multitask.py            # Existing Phase 3 multi-task model
+│   ├── multitask.py            # Existing Phase 2 multi-task model
 │   ├── inference.py            # predict_record()
 │   └── checkpoints/
-│       └── phase3_best.ckpt
+│       └── phase2_best.ckpt
 ├── specialists/
 │   ├── binary_specialist.py    # BinarySpecialistModule
 │   ├── train_specialist.py     # CLI for training one specialist

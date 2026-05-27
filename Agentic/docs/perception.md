@@ -1,8 +1,8 @@
 # Perception adapter (`perception/`)
 
-Loads the Phase 3 (`AuxiliaryCalibrationModule`) checkpoint and emits a
-typed `PerceptionRecord` per image. The adjudicator and the gate read
-from this record; raw tensors and images stay inside this module.
+Loads the Phase 2 (`FinetuneModule`) checkpoint and emits a typed
+`PerceptionRecord` per image. The adjudicator and the gate read from
+this record; raw tensors and images stay inside this module.
 
 ## What `PerceptionRecord` exposes
 
@@ -16,17 +16,20 @@ from this record; raw tensors and images stay inside this module.
 * `joint_min_confidence`, `joint_mean_confidence`,
   `chaos_any_present`, `clue_count_present` — aggregate signals.
 
+Per-concept confidence is the deterministic sigmoid margin
+`max(p, 1-p)` — no learned confidence module.
+
 ## Architecture auto-detection
 
 The loader uses `checkpoint_inspect.inspect_checkpoint` to recover
-backbone / `out_indices` / `num_aux_agents` / `aux_agent_hidden_dim`
+backbone / `out_indices` / `num_clues` / `num_chaos` / `img_size`
 straight from the saved state dict. Detection covers ConvNeXt, Swin,
 ResNet, EfficientNet, ViT, DeiT3, BEiT, EVA02 — no `--backbone_name`
 required on the CLI.
 
 ```bash
 python -m Agentic.perception.checkpoint_inspect \
-    CGCL/checkpoints/calibrate/convnext_base/best.ckpt
+    CGCL/checkpoints/finetune/convnext_base/best.ckpt
 ```
 
 Add `--debug` to dump head/encoder state-dict keys when a load fails.
@@ -37,7 +40,7 @@ Add `--debug` to dump head/encoder state-dict keys when a load fails.
 from Agentic.perception import predict_record, PerceptionModel
 record = predict_record(
     image_path="Annotated_data/Images/ISIC_0000287.jpg",
-    checkpoint="CGCL/checkpoints/calibrate/convnext_base/best.ckpt",
+    checkpoint="CGCL/checkpoints/finetune/convnext_base/best.ckpt",
 )
 print(record.concept_names())
 print(record.p_multi_vector())

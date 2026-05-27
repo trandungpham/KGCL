@@ -1,9 +1,9 @@
 """
 Probe a perception checkpoint and recover the architecture needed to
 load it. Different training runs produce checkpoints with different
-backbones, ``out_indices``, ``num_aux_agents`` / ``aux_agent_hidden_dim``;
-this inspector reads everything the loader needs straight from the saved
-state dict, so the caller passes an exact match to :class:`MultiTaskNet`.
+backbones and ``out_indices``; this inspector reads everything the
+loader needs straight from the saved state dict, so the caller passes
+an exact match to :class:`MultiTaskNet`.
 
 CLI::
 
@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -76,9 +75,6 @@ class CheckpointConfig:
     num_clues:     int
     num_chaos:     int
     num_diag:      int = 2
-    use_agentic_aux: bool = False
-    num_aux_agents:  int = 4
-    aux_agent_hidden_dim: int = 256
     img_size:      int = 224
     last_dim:      int = 0
     out_indices:   Tuple[int, ...] = (1, 2, 3, 4)
@@ -170,30 +166,7 @@ def _infer_last_dim(sd: Dict[str, Any], num_clues: int = 0, num_chaos: int = 0) 
     return 0
 
 
-def _infer_aux(sd: Dict[str, Any]) -> Tuple[bool, int, int]:
-    agent_keys = [
-        k for k in sd
-        if "auxiliary_layer.estimators.0.agents." in k
-        and k.endswith(".0.weight")
-    ]
-    if not agent_keys:
-        return False, 0, 0
-
-    indices: set = set()
-    for k in agent_keys:
-        m = re.search(r"\.agents\.(\d+)\.", k)
-        if m:
-            indices.add(int(m.group(1)))
-    num_aux_agents = len(indices) if indices else 0
-
-    w = _find_key(sd, "auxiliary_layer.estimators.0.agents.0.0.weight")
-    aux_agent_hidden_dim = int(w.shape[0]) if w is not None else 0
-    return True, num_aux_agents, aux_agent_hidden_dim
-
-
 def _infer_phase(sd: Dict[str, Any], hp: Dict[str, Any]) -> str:
-    if any("auxiliary_layer.estimators." in k for k in sd):
-        return "calibrate"
     if any("diagnosis_head." in k for k in sd):
         return "finetune"
     return "pretrain"
@@ -374,12 +347,6 @@ def inspect_checkpoint(checkpoint_path: Path | str) -> CheckpointConfig:
     num_chaos = _infer_num_chaos(sd) or int(hp.get("num_chaos", 2))
     last_dim  = _infer_last_dim(sd, num_clues=num_clues, num_chaos=num_chaos)
 
-    use_aux, n_agents, aux_hidden = _infer_aux(sd)
-    if not use_aux and hp.get("use_agentic_aux"):
-        use_aux = True
-        n_agents = int(hp.get("num_aux_agents", 4))
-        aux_hidden = int(hp.get("aux_agent_hidden_dim", 256))
-
     img_size_hint = int(hp.get("img_size", 224))
     backbone, out_indices, warnings = _resolve_backbone(
         sd, last_dim, img_size=img_size_hint,
@@ -392,9 +359,6 @@ def inspect_checkpoint(checkpoint_path: Path | str) -> CheckpointConfig:
         backbone_name=backbone,
         num_clues=num_clues, num_chaos=num_chaos,
         num_diag=int(hp.get("num_diag", 2)),
-        use_agentic_aux=use_aux,
-        num_aux_agents=n_agents or int(hp.get("num_aux_agents", 4)),
-        aux_agent_hidden_dim=aux_hidden or int(hp.get("aux_agent_hidden_dim", 256)),
         img_size=img_size_hint, last_dim=last_dim, out_indices=out_indices,
         phase=_infer_phase(sd, hp),
         has_clue_thresholds=has_th, clue_thresholds=thresholds,
@@ -423,8 +387,7 @@ def _cli(argv: Optional[List[str]] = None) -> None:
             print(f"  {k}: {v!r}")
         print(f"\nhead keys:")
         head_keys = sorted([k for k in sd if any(s in k for s in
-            ("clue_head", "chaos_head", "diagnosis_head", "clue_area_head",
-             "auxiliary_layer"))])
+            ("clue_head", "chaos_head", "diagnosis_head", "clue_area_head"))])
         for k in head_keys:
             tensor = sd[k]
             shape = tuple(tensor.shape) if hasattr(tensor, "shape") else "?"
@@ -450,9 +413,6 @@ def _cli(argv: Optional[List[str]] = None) -> None:
     print(f"num_clues:    {cfg.num_clues}")
     print(f"num_chaos:    {cfg.num_chaos}")
     print(f"img_size:     {cfg.img_size}")
-    print(f"use_agentic_aux:      {cfg.use_agentic_aux}")
-    print(f"num_aux_agents:       {cfg.num_aux_agents}")
-    print(f"aux_agent_hidden_dim: {cfg.aux_agent_hidden_dim}")
     print(f"clue_thresholds:      {'present' if cfg.has_clue_thresholds else 'absent'}")
     for w in cfg.warnings:
         print(f"WARNING: {w}")
